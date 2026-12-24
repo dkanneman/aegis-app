@@ -165,6 +165,21 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     assert.equal(rides[0].revision,5)
     await call(dad,'item_update',{...accept,mutation_id:randomUUID(),expected_revision:4},409)
   })
+  await t.test('scheduled checks accept one unexpired ticket once and return no private details',async()=>{
+    const value=randomUUID().replaceAll('-','').repeat(2)
+    const send=(ticket)=>integration(new Request('http://127.0.0.1:54321',{method:'POST',headers:{'x-pepper-pickup-tick':ticket}}))
+    await sql`insert into private.pickup_worker_tick values(true,sha256(convert_to(${value},'UTF8')),now()-interval '1 second')`
+    assert.equal((await send(value)).status,401)
+    await sql`update private.pickup_worker_tick set expires_at=now()+interval '30 seconds'`
+    assert.equal((await send('f'.repeat(64))).status,401)
+    assert.equal((await send('invalid')).status,401)
+    const responses=await Promise.all([send(value),send(value)])
+    assert.deepEqual(responses.map(r=>r.status).sort(),[200,401])
+    assert.deepEqual(await responses.find(r=>r.ok).json(),{ok:true})
+    assert.equal((await send(value)).status,401)
+    const [check]=await sql`select ticket_hash is null as consumed from private.pickup_worker_tick`
+    assert.equal(check.consumed,true)
+  })
   await t.test('worker needs authorization and opt-in, then scans one account with a cooldown',async()=>{
     const tick=async (key,expected=200)=>{
       const r=await integration(new Request('http://127.0.0.1:54321',{method:'POST',headers:{'x-pepper-pickup-worker':key}}))

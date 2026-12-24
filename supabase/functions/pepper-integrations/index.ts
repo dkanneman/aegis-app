@@ -57,10 +57,22 @@ Deno.serve(async(req:Request)=>{
   // Optional server schedule only. A publishable API key or member session
   // cannot authorize unattended Gmail reads for other people.
   const workerKey=Deno.env.get('PEPPER_PICKUP_WORKER_KEY')
-  if(workerKey && workerKey.length>=32 && req.headers.get('x-pepper-pickup-worker')===workerKey){
+  const tick=req.headers.get('x-pepper-pickup-tick')
+  if(tick!==null || req.headers.has('x-pepper-pickup-worker')){
+    const denied=()=>json(req,{error:'Invalid worker authorization.'},401)
+    if(!workerKey || workerKey.length<32)return denied()
     try{
+      if(tick!==null){
+        // The HTTP queue gets a short-lived, one-use ticket, never the server key.
+        if(!/^[0-9a-f]{64}$/.test(tick) || req.headers.has('x-pepper-pickup-worker'))return denied()
+        const claimed=await sql`update private.pickup_worker_tick set ticket_hash=null
+          where singleton and expires_at>clock_timestamp() and ticket_hash=decode(${await digest(tick)},'hex')
+          returning singleton`
+        if(!claimed.length)return denied()
+      }else if(req.headers.get('x-pepper-pickup-worker')!==workerKey)return denied()
       const scan=await scanSchoolMail(sql,readConfig).catch(()=>({checked:false,error:'School scan failed'}))
       const push=await sendPickupAlerts(sql)
+      if(tick!==null)return json(req,{ok:!('error' in scan)},'error' in scan?503:200)
       return json(req,{scan,push},'error' in scan?503:200)
     }catch{return json(req,{error:'Pickup delivery unavailable.'},503)}
   }

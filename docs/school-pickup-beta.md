@@ -1,6 +1,6 @@
 # School pickup milestone
 
-Local candidate based on 5205b1a. No hosted migration, real message read, push, or Apple upload took place.
+Family beta for build 0.1.0 (8). Use the isolated checks below before activating the hosted worker.
 
 ## Family experience
 
@@ -44,7 +44,8 @@ The fixture blocks provider network requests, uses dummy identities and exercise
 ## Beta rollout and rollback
 
 - Confirm the beta revision, profile and schedule prerequisites, active adult and student roles, and recovery from a backup before changing hosted data. Apply only the new pickup migration. Verify private table RLS and denied browser grants. Deploy the matching pepper-integrations, pepper-family-api and pepper-horizon functions with shared modules, then the web bundle. Preserve the current gateway authentication settings.
-- Keep the worker disabled by default. Provision a dedicated random PEPPER_PICKUP_WORKER_KEY of at least 32 characters in the server environment and a protected scheduler. The scheduled POST to the existing pepper-integrations endpoint requires the normal gateway credential and the x-pepper-pickup-worker header. No member session is used. Schedule once a minute for this small beta, independently of any calendar writer. Each tick checks one eligible opted-in connection, with a five-minute minimum between attempts per account, and drains eligible push retries. Monitor last successful checks, rejected calls and pending deliveries. No schedule is installed by the migration.
+- Apply the school_pickup_tick migration and deploy pepper-integrations before activating the dedicated schedule in supabase/ops/school_pickup_beta.sql on the beta project only. Keep PEPPER_PICKUP_WORKER_KEY (at least 32 random characters) in server secrets. Never place it in cron or the HTTP queue. The job issues a random 30-second ticket and the function atomically consumes it before checking for work. No account information is returned. Verify the initial health request, then expect no HTTP calls while idle.
+- The minute job checks one eligible opted-in connection, with at least five minutes between attempts per account, and drains eligible push retries. Monitor last successful checks, rejected calls and pending deliveries. Pause with `select cron.unschedule('pepper-school-pickup');` before rollback. Neither migration enables scheduling. Keep cron execution disabled when restoring backups.
 - Enable Push Notifications for the existing com.dkanneman.pepper App ID, verify the entitlement in the signed provisioning profile and configure PEPPER_APNS_KEY_ID and PEPPER_APNS_KEY only on the server. The sender targets production APNs for TestFlight. The simulator build cannot prove device registration or delivery. Verify the next available Apple build number before signing.
 - Canary with one harmless synthetic school email, two adult accounts and the student. Verify original privacy, correct local time, no shared write until review, request on the locked driver phone, tap through unlock, decline/reassignment, confirmation, participant notifications, acknowledgement, refresh and no duplicate or unrelated alert. Check that a newer change invalidates a previous acceptance. Stop for any wrong recipient, wrong date, false coverage or failed delivery.
 - For rollback, pause the dedicated worker, roll back web and functions together, and retain all shared changes, alerts and audit history for reconciliation. The local SQL rollback refuses populated history and must never be used for live cleanup.
