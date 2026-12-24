@@ -8,6 +8,8 @@ export type PrivateSource = {
   status?: string;
   last_success_at?: string | null;
   last_error?: string | null;
+  school_auto_check?: boolean;
+  school_checked_at?: string | null;
   selected_calendars?: Array<{ id: string; summary: string }>;
 };
 type Calendar = { id: string; summary: string };

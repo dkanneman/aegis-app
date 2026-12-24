@@ -14,6 +14,7 @@ struct PepperWebView: UIViewRepresentable {
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
         configuration.applicationNameForUserAgent = "Pepper-iOS"
+        configuration.userContentController.add(context.coordinator, name: "pepperPickups")
         configuration.userContentController.add(
             context.coordinator,
             name: Coordinator.companionMessageName
@@ -40,6 +41,7 @@ struct PepperWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {}
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "pepperPickups")
         webView.configuration.userContentController.removeScriptMessageHandler(
             forName: Coordinator.companionMessageName
         )
@@ -133,9 +135,16 @@ struct PepperWebView: UIViewRepresentable {
             guard
                 message.frameInfo.isMainFrame,
                 message.frameInfo.securityOrigin.protocol == allowedScheme,
-                message.frameInfo.securityOrigin.host == allowedHost,
-                let payload = message.body as? [String: Any]
+                message.frameInfo.securityOrigin.host == allowedHost
             else { return }
+            if message.name == "pepperPickups", let action = message.body as? String {
+                guard action == "enable" || action == "restore" else { return }
+                Task { @MainActor in
+                    await PickupNotifications.register(browser: browser, requestPermission: action == "enable")
+                }
+                return
+            }
+            guard let payload = message.body as? [String: Any] else { return }
 
             if message.name == Self.biometricMessageName {
                 handleBiometricMessage(payload)

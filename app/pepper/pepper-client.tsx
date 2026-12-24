@@ -2,6 +2,7 @@
 
 import type { CSSProperties, FormEvent } from "react";
 import { PrivateSources, type PrivateSource } from "./private-sources";
+import { SchoolPickups, PickupSettings } from "./school-pickups";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
@@ -1490,6 +1491,7 @@ export function PepperClient() {
     setSyncing(true);
     try {
       const result = await call({ action: "state", progressive: true }, session);
+      if (activeSessionRef.current !== session) return;
       setState((current) =>
         current ? { ...current, ...result.state } : result.state,
       );
@@ -2589,6 +2591,15 @@ export function PepperClient() {
       restoreSession(session);
     };
     const onNativeLock = () => lockNativeSession();
+    const openPickup = () => {
+      setSelectedItem(null);
+      setInboxOpen(false);
+      setFrontSeatOpen(false);
+      setView("today");
+      window.scrollTo(0, 0);
+      window.dispatchEvent(new Event("pepper:pickup"));
+    };
+    window.addEventListener("pepper:open-pickup", openPickup);
     const onBiometricResult = (event: Event) => {
       const detail = (event as CustomEvent<{ message?: string }>).detail;
       if (detail?.message) setMessage(detail.message);
@@ -2607,6 +2618,7 @@ export function PepperClient() {
       window.clearTimeout(timer);
       window.removeEventListener("pepper:native-session", onNativeSession);
       window.removeEventListener("pepper:native-lock", onNativeLock);
+      window.removeEventListener("pepper:open-pickup", openPickup);
       window.removeEventListener("pepper:biometric-result", onBiometricResult);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3576,6 +3588,16 @@ export function PepperClient() {
           </div>
         ) : null}
 
+        <SchoolPickups key={token} me={state.member.id} visible={view === "today"}
+          call={body => call(body, token, AbortSignal.timeout(20000))}
+          onChanged={async () => {
+            if (activeSessionRef.current !== token) return;
+            await Promise.all([load(token), refreshDayPlanAfterChange(token)]);
+            if (activeSessionRef.current !== token) return;
+            if (view === "member" && memberState) await loadMember(memberState.member.slug);
+            if (loadedSections.has("family")) await loadSection("family", true);
+          }} />
+
         {view === "today" ? (
           <>
             <section className={styles.hero}>
@@ -4048,7 +4070,10 @@ export function PepperClient() {
         {view === "connections" ? (
           loadedSections.has("connections") ? (
             <>
-            {["adult_admin", "adult", "teen"].includes(state.member.role) ? <PrivateSources sources={state.integrations?.sources} call={call} ios={isPepperIOS} onChanged={async () => { await loadSection("connections", true); await refreshDayPlanAfterChange(token); }} /> : null}
+            <PickupSettings native={isPepperIOS} call={call} source={state.integrations?.sources?.gmail}
+              reload={() => loadSection("connections", true)}
+              canScan={["adult_admin", "adult"].includes(state.member.role) && Boolean(state.integrations?.sources?.gmail?.email)} />
+            {["adult_admin", "adult", "teen"].includes(state.member.role) ? <PrivateSources sources={state.integrations?.sources} call={call} ios={isPepperIOS} onChanged={async () => { await loadSection("connections", true); await refreshDayPlanAfterChange(token); window.dispatchEvent(new Event("pepper:pickup")); }} /> : null}
             <ConnectionsPage
               calendar={calendar}
               gmail={state.integrations?.gmail}

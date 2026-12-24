@@ -1,6 +1,7 @@
 import type postgres from 'npm:postgres@3.4.7'
 import {assertReadScopes,READ_SCOPES,normalizeSourceEvent,deduplicateSourceEvents,emailSuggestion,type ReadCapability,type GoogleReadEvent} from './planning-sources.ts'
 import {extractGmailContent,gmailHeader} from './gmail-intelligence.ts'
+import {saveSchoolNotices,schoolStudents,type SchoolMail} from './pickup-intake.ts'
 
 type Sql = ReturnType<typeof postgres>
 type Member = {id:string;household_id:string;session_id:string;role:string}
@@ -100,7 +101,7 @@ export async function finishReadSource(sql:Sql,req:Request,config:Config) {
   return redirect()
 }
 export async function readSourceStatus(sql:Sql,member:Member) {
-  const rows=await sql`select capability,email,status,last_success_at,last_attempt_at,last_error,selected_calendars from private.planning_source_connections where member_id=${member.id}::uuid and household_id=${member.household_id}::uuid`
+  const rows=await sql`select capability,email,status,last_success_at,last_attempt_at,last_error,selected_calendars,school_auto_check,school_checked_at,school_attempted_at from private.planning_source_connections where member_id=${member.id}::uuid and household_id=${member.household_id}::uuid`
   return Object.fromEntries(rows.map(r=>[r.capability,{...r,status:r.status==='connected'&&Date.now()-new Date(r.last_success_at).getTime()>30*60000?'stale':r.status}]))
 }
 export async function disconnectReadSource(sql:Sql,member:Member,capability:ReadCapability) {
@@ -113,7 +114,8 @@ export async function disconnectReadSource(sql:Sql,member:Member,capability:Read
   return {ok:true}
 }
 export async function sourceItems(sql:Sql,member:Member) {
-  const rows=await sql`select c.capability,i.data from private.planning_source_items i join private.planning_source_connections c on c.id=i.connection_id where c.member_id=${member.id}::uuid and c.household_id=${member.household_id}::uuid and c.status<>'disconnected'`
+  const rows=await sql`select c.capability,i.data from private.planning_source_items i join private.planning_source_connections c on c.id=i.connection_id where c.member_id=${member.id}::uuid and c.household_id=${member.household_id}::uuid and c.status<>'disconnected'
+    and not exists(select 1 from private.school_notices n where n.connection_id=c.id and n.message_id=i.source_id)`
   return {events:deduplicateSourceEvents(rows.filter(r=>r.capability==='calendar_read').map(r=>r.data as NonNullable<ReturnType<typeof normalizeSourceEvent>>)),emails:rows.filter(r=>r.capability==='gmail').map(r=>r.data as NonNullable<ReturnType<typeof emailSuggestion>>)}
 }
 export async function discoverReadCalendars(sql:Sql,member:Member,config:Config) {
@@ -141,6 +143,50 @@ export async function selectReadCalendars(sql:Sql,member:Member,ids:unknown,conf
   })
   return {ok:true}
 }
+async function readMail(id:string, token:string):Promise<SchoolMail> {
+  const raw=await google(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`,token)
+  const content=extractGmailContent(raw)
+  return {id:raw.id,threadId:raw.threadId,subject:gmailHeader(raw,'subject'),sender:gmailHeader(raw,'from'),body:content.bodyText||String(raw.snippet||''),received_at:new Date(Number(raw.internalDate)).toISOString()}
+}
+
+// A dedicated read-only search keeps school notices independent of the latest
+// 30-message suggestions. Advance the checkpoint only after a complete scan.
+export async function scanSchoolMail(sql:Sql, config:Config, memberId?:string) {
+  const [c]=await sql<(Connection & {school_checked_at:string|null})[]>`with candidate as (select c.id from private.planning_source_connections c
+    join public.household_members m on m.id=c.member_id and m.household_id=c.household_id
+    where c.capability='gmail' and c.status in ('connected','error','pending') and m.active and m.removed_at is null
+    and m.role in ('adult','adult_admin') and (m.id=${memberId||null}::uuid or
+      (${memberId||null}::uuid is null and c.school_auto_check
+        and (c.school_attempted_at is null or c.school_attempted_at<now()-interval '5 minutes')))
+    and exists(select 1 from private.school_profiles p where p.household_id=m.household_id
+      and p.first_day<=current_date+90 and p.last_day>=current_date-7)
+    order by school_attempted_at nulls first limit 1 for update of c skip locked)
+    update private.planning_source_connections c set school_attempted_at=now()
+    from candidate where c.id=candidate.id returning c.*`
+  if (!c) return {checked:false}
+  const started=new Date()
+  const students=await schoolStudents(sql,c.household_id)
+  if(!students.length)return {checked:false}
+  const token=await access(sql,c,config)
+  const since=Math.max(started.getTime()-7*86400000,Number(new Date(c.school_checked_at||0))-3600000)
+  const q='after:'+Math.floor(since/1000)+' -in:trash -in:spam {dismissed dismissal "early release" "minimum day" "half day" "shortened day" "pickup changed" "pickup moved" "pick up moved" "pickup rescheduled"}'
+  const page=await google('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=50&q='+encodeURIComponent(q),token)
+  if (page.nextPageToken || (page.messages!==undefined && !Array.isArray(page.messages))) throw error('School search incomplete. Check Gmail directly.',503)
+  const mails:SchoolMail[]=[]
+  for(const message of page.messages||[]){
+    if(Date.now()-started.getTime()>45000)throw error('School search timed out. Check Gmail directly.',503)
+    mails.push(await readMail(message.id,token))
+  }
+  await sql.begin(async tx=>{
+    const current=await tx`update private.planning_source_connections set school_checked_at=greatest(school_checked_at,now())
+      where id=${c.id} and generation=${c.generation} and member_id=${c.member_id} and household_id=${c.household_id}
+      and (${Boolean(memberId)} or school_auto_check) and status<>'disconnected' returning id`
+    if(!current.length)throw error('The email connection changed. Check again.',409)
+    await saveSchoolNotices(tx,c,students,mails)
+  })
+  return {checked:true}
+}
+
 export async function syncReadSource(sql:Sql,member:Member,capability:ReadCapability,config:Config) {
   const c=await owned(sql,member,capability),lease=crypto.randomUUID()
   if(!UUID.test(c.id))throw error('Invalid source identity.')
@@ -148,7 +194,9 @@ export async function syncReadSource(sql:Sql,member:Member,capability:ReadCapabi
   if(!claimed.length)throw error('Sync is already running. Retry shortly.',409)
   try {
     const token=await access(sql,c,config)
-    const items:{source_id:string;data:object}[]=[]
+    const items:{source_id:string;data:postgres.JSONValue}[]=[]
+    const schoolMail:SchoolMail[]=[]
+    const students=capability==='gmail' && ['adult_admin','adult'].includes(member.role) ? await schoolStudents(sql,member.household_id) : []
     const start=Date.now(),deadline=start+45000
     if(capability==='calendar_read') {
       for(const calendar of c.selected_calendars) {
@@ -171,11 +219,10 @@ export async function syncReadSource(sql:Sql,member:Member,capability:ReadCapabi
       const threads=new Map<string,{id:string;threadId:string;subject:string;sender:string;body:string;received_at:string}>()
       for(const message of page.messages||[]) {
         if(Date.now()>deadline)throw error('Email scan exceeded its safe time limit; previous results were retained.',503)
-        const raw=await google(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(message.id)}?format=full`,token)
-        const content=extractGmailContent(raw)
-        const input={id:raw.id,threadId:raw.threadId,subject:gmailHeader(raw,'subject'),sender:gmailHeader(raw,'from'),body:content.bodyText||String(raw.snippet||''),received_at:new Date(Number(raw.internalDate)).toISOString()}
-        const previous=threads.get(raw.threadId||raw.id)
-        if(!previous||input.received_at>previous.received_at)threads.set(raw.threadId||raw.id,input)
+        const input=await readMail(message.id,token)
+        schoolMail.push(input)
+        const previous=threads.get(input.threadId||input.id)
+        if(!previous||input.received_at>previous.received_at)threads.set(input.threadId||input.id,input)
       }
       for(const input of threads.values()){
         const data=emailSuggestion(input,c.email)
@@ -185,6 +232,7 @@ export async function syncReadSource(sql:Sql,member:Member,capability:ReadCapabi
     await sql.begin(async tx=>{
       const current=await tx`select id from private.planning_source_connections where id=${c.id}::uuid and generation=${c.generation} and lease_id=${lease}::uuid for update`
       if(!current.length)throw error('Source selection changed during sync. Refresh again.',409)
+      if(students.length)await saveSchoolNotices(tx,c,students,schoolMail)
       await tx`delete from private.planning_source_items where connection_id=${c.id}::uuid`
       for(const item of items)await tx`insert into private.planning_source_items(connection_id,source_id,data) values(${c.id}::uuid,${item.source_id},${tx.json(item.data)}) on conflict(connection_id,source_id) do update set data=excluded.data,synced_at=now()`
       await tx`update private.planning_source_connections set status='connected',last_success_at=now(),last_error=null,lease_id=null,lease_until=null where id=${c.id}::uuid`

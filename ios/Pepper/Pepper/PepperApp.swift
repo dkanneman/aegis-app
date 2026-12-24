@@ -1,7 +1,9 @@
 import SwiftUI
+import UserNotifications
 
 @main
 struct PepperApp: App {
+    @UIApplicationDelegateAdaptor(PickupNotifications.self) private var notifications
     @StateObject private var browser = PepperBrowserModel()
     @StateObject private var healthBridge = PepperHealthBridgeStore()
 
@@ -10,6 +12,82 @@ struct PepperApp: App {
             PepperRootView(browser: browser, healthBridge: healthBridge)
                 .preferredColorScheme(.light)
         }
+    }
+}
+
+@MainActor
+final class PickupNotifications: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    static weak var browser: PepperBrowserModel?
+    private static var requestedSession: String?
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    static func register(browser: PepperBrowserModel, requestPermission: Bool) async {
+        self.browser = browser
+        let center = UNUserNotificationCenter.current()
+        do {
+            let session = try await browser.currentPepperSessionToken()
+            if requestPermission {
+                guard try await center.requestAuthorization(options: [.alert, .sound]) else {
+                    status("Allow notifications for Pepper in iPhone Settings.")
+                    return
+                }
+            } else {
+                let settings = await center.notificationSettings()
+                guard settings.authorizationStatus == .authorized else { return }
+            }
+            guard session == (try await browser.currentPepperSessionToken()) else { return }
+            requestedSession = session
+            UIApplication.shared.registerForRemoteNotifications()
+        } catch { status("Unlock Pepper and try enabling alerts again.") }
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        guard let session = Self.requestedSession, let browser = Self.browser else { return }
+        Self.requestedSession = nil
+        Task {
+            do {
+                guard try await browser.currentPepperSessionToken() == session else { return }
+                var request = URLRequest(url: PepperConfiguration.familyAPIURL, timeoutInterval: 15)
+                request.httpMethod = "POST"
+                request.setValue(session, forHTTPHeaderField: "x-pepper-session")
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(PepperConfiguration.supabaseAnonKey, forHTTPHeaderField: "apikey")
+                request.setValue("Bearer " + PepperConfiguration.supabaseAnonKey, forHTTPHeaderField: "Authorization")
+                request.httpBody = try JSONEncoder().encode([
+                    "action": "pickup_device",
+                    "token": deviceToken.map { String(format: "%02x", $0) }.joined()
+                ])
+                let (data, response) = try await URLSession.shared.data(for: request)
+                struct Result: Decodable { let ok: Bool; let configured: Bool }
+                let result = try JSONDecoder().decode(Result.self, from: data)
+                guard (response as? HTTPURLResponse)?.statusCode == 200, result.ok else { throw URLError(.badServerResponse) }
+                Self.status(result.configured ? "Registered for school pickup alerts." : "Device registered. Push delivery is not configured yet.")
+            } catch { Self.status("Couldn’t register alerts. Retry from Connections.") }
+        }
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        Self.requestedSession = nil
+        Self.status("Apple notification registration failed. Retry from Connections.")
+    }
+
+    private static func status(_ message: String) {
+        browser?.webView?.callAsyncJavaScript(
+            "window.dispatchEvent(new CustomEvent('pepper:pickup-registration',{detail:message}))",
+            arguments: ["message": message], in: nil, in: .page, completionHandler: nil)
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        await MainActor.run { Self.browser?.webView?.evaluateJavaScript("window.dispatchEvent(new Event('pepper:pickup'))") }
+        return [.banner, .sound]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        await MainActor.run { Self.browser?.webView?.evaluateJavaScript("window.dispatchEvent(new Event('pepper:open-pickup'))") }
     }
 }
 

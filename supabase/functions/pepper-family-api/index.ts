@@ -11,6 +11,8 @@ import {
 import {publicAppointmentSyncResult} from '../aegis-bridge-worker/logic.ts'
 import {calendarMutationActionKey,calendarMutationKind,isAdultHouseholdRole,parseExpectedEventRevision} from '../_shared/calendar-contribution.ts'
 import {sourceItems,readSourceStatus} from '../_shared/planning-source-runtime.ts'
+import {pickupFeed,schoolDecision} from './school-pickup.ts'
+import {pickupDevice,sendPickupAlerts} from '../_shared/pickup-push.ts'
 const DATABASE_SSL=Deno.env.get('PEPPER_DB_SSL')==='disable'?false:'require'
 const sql=postgres(Deno.env.get('SUPABASE_DB_URL')!,{ssl:DATABASE_SSL,prepare:false,max:1,idle_timeout:20,connect_timeout:10})
 const SUPABASE_URL=Deno.env.get('SUPABASE_URL')||''
@@ -906,7 +908,7 @@ async function updateFamilyItem(member:any,body:any){
     const updatedRows=await tx<any[]>`select id,title,owner_member_id,creator_member_id,visibility,status,due_at,source,(to_jsonb(tasks)->>'source_url') as source_url,(to_jsonb(tasks)->>'source_capture_id') as source_capture_id,area,project,priority,classification,tags,notes,waiting_on,recurrence,completed_at,next_action,deleted_at,updated_at,importance,urgency,deadline_type,due_date_confidence,waiting_follow_up_at,blocked,snoozed_until,dismissed_for_date::text,manually_pinned,daily_plan_state,priority_score,priority_reason,estimated_minutes,priority_classification_confidence from public.tasks where id=${itemId}::uuid and household_id=${member.household_id}::uuid`
       return {ok:true,item_type:itemType,id:itemId,operation,item:updatedRows[0]}
     }
-    const rows=await tx<any[]>`select id,household_id,title,owner_member_id,visibility,status,transport_owner_member_id,trusted_driver_id,revision from public.events where id=${itemId}::uuid and household_id=${member.household_id}::uuid and ((${operation}='restore' and deleted_at is not null) or (${operation}<>'restore' and deleted_at is null))`
+    const rows=await tx<any[]>`select id,household_id,title,owner_member_id,visibility,status,transport_owner_member_id,trusted_driver_id,revision,kind,transport_status from public.events where id=${itemId}::uuid and household_id=${member.household_id}::uuid and ((${operation}='restore' and deleted_at is not null) or (${operation}<>'restore' and deleted_at is null)) for update`
     const item=rows[0]
     if(!item)throw Object.assign(new Error('Event not found.'),{status:404})
     if(item.visibility==='private'&&item.owner_member_id!==member.id)throw Object.assign(new Error('That event is private.'),{status:403})
@@ -974,6 +976,7 @@ async function updateFamilyItem(member:any,body:any){
       if(!replayRows[0]||Number(replayRows[0].revision)<Number(expectedRevision)+1)throw Object.assign(new Error('That event changed somewhere else. Refresh before changing it again.'),{status:409})
       return {ok:true,item_type:itemType,id:itemId,operation,item:eventWithRevision(replayRows[0]),idempotent_replay:true}
     }
+    if(operation==='accept'&&item.kind==='school_pickup'&&item.transport_status!=='assigned')throw Object.assign(new Error('This ride is no longer awaiting confirmation.'),{status:409})
     const updatedRows=await tx<any[]>`
       update public.events set
         title=case when ${operation}='edit' then ${title} else title end,
@@ -1200,6 +1203,20 @@ if(action==='pin_setup'){
 }
 const token=req.headers.get('x-pepper-session')||'';const member=await validSession(token);if(!member)return json(req,{error:'Unlock Pepper again to continue.',code:'session_required'},401);await sql`update public.member_sessions set last_seen_at=now() where token=${token}::uuid`;
 if(action==='logout'){await sql`update public.member_sessions set revoked_at=now() where token=${token}::uuid`;return json(req,{ok:true})}
+if(action==='pickup_feed')return json(req,await pickupFeed(sql,member))
+if(action==='pickup_device'){
+  try{return json(req,await pickupDevice(sql,member.session_id,b.token))}
+  catch{return json(req,{error:'Device registration failed. Retry from Connections.'},503)}
+}
+if(action==='pickup_seen'){
+  await sql`update private.pickup_alerts set seen_at=now() where recipient_id=${member.id} and id=${b.alert_id}::uuid`
+  return json(req,{ok:true})
+}
+if(['school_preview','school_apply','school_ignore'].includes(action)){
+  const result=await schoolDecision(sql,member,b)
+  if(action==='school_apply')await sendPickupAlerts(sql,member.household_id).catch(()=>null)
+  return json(req,result)
+}
 if(action==='account_delete'){return json(req,await deleteAccount(member,b))}
 const headers:any={'content-type':'application/json','x-pepper-session':token,apikey:SUPABASE_ANON_KEY,authorization:`Bearer ${SUPABASE_ANON_KEY}`}
 if(action==='state'){
@@ -1258,7 +1275,11 @@ if(action==='day_plan'){
 if(action==='day_plan_task_action'){return json(req,await updateDailyPlanTask(member,b))}
 if(action==='day_plan_warning_decide'){return json(req,await decideDayPlanWarning(member,b))}
 if(action==='member_state'){return json(req,{state:await memberState(member,String(b.member_slug||''))})}
-if(action==='item_update'){return json(req,await updateFamilyItem(member,b))}
+if(action==='item_update'){
+  const result=await updateFamilyItem(member,b)
+  if(result.item?.kind==='school_pickup')await sendPickupAlerts(sql,member.household_id).catch(()=>null)
+  return json(req,result)
+}
 if(action==='member_setup_save'){return json(req,await saveMemberSetup(member,b))}
 if(action==='member_photo_save'){return json(req,await saveMemberPhoto(member,b))}
 if(action==='member_photo_remove'){return json(req,await removeMemberPhoto(member,b))}
@@ -1298,8 +1319,16 @@ if(action==='calendar_status'){const r=await proxy(CALENDAR,headers,{action:'sta
 if(action==='calendar_start'){const r=await proxy(CALENDAR,headers,{action:'start',session_token:token,return_target:b.return_target});return json(req,r.data,r.status)}
 if(action==='calendar_sync'){const r=await proxy(CALENDAR,headers,{action:'sync',session_token:token,force:true});return json(req,r.data,r.status)}
 if(action==='email_start'){const r=await proxy(INTEGRATIONS,headers,{action:'gmail_start',return_target:b.return_target});return json(req,r.data,r.status)}
+if(['school_auto_check','school_scan'].includes(action)){const r=await proxy(INTEGRATIONS,headers,{action,enabled:b.enabled});return json(req,r.data,r.status)}
 if(['calendar_read_start','source_calendars','source_select','source_sync','source_disconnect'].includes(action)){const r=await proxy(INTEGRATIONS,headers,{action,return_target:b.return_target,calendar_ids:b.calendar_ids,capability:b.capability});return json(req,r.data,r.status)}
 if(action==='health_pair'){const r=await proxy(INTEGRATIONS,headers,{action:'health_pair',client:b.client});return json(req,r.data,r.status)}
 if(action==='integration_status'){const r=await proxy(INTEGRATIONS,headers,{action:'status'});return json(req,r.data,r.status)}
 return json(req,{error:'Unknown Pepper action.',code:'unknown_action'},400)
-}catch(e){console.error(e);const status=typeof (e as any)?.status==='number'?(e as any).status:500;return json(req,{error:e instanceof Error?e.message:'Pepper hit an unexpected error.'},status)}})
+}catch(e){
+  const status=typeof (e as any)?.status==='number'?(e as any).status:500
+  if(action.startsWith('pickup_')||action.startsWith('school_')){
+    return json(req,{error:status<500&&e instanceof Error?e.message:'Could not verify the school change. Refresh and try again.'},status)
+  }
+  console.error(e)
+  return json(req,{error:e instanceof Error?e.message:'Pepper hit an unexpected error.'},status)
+}})

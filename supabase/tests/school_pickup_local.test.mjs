@@ -1,0 +1,243 @@
+// Exact loopback-only disposable database. No real Google or Apple requests.
+import assert from 'node:assert/strict'
+import {registerHooks} from 'node:module'
+import {randomUUID,generateKeyPairSync} from 'node:crypto'
+import test from 'node:test'
+import postgres from 'postgres'
+
+registerHooks({resolve(specifier,context,next){
+  return next(({'npm:postgres@3.4.7':'postgres','npm:jose@6.1.3':'jose'})[specifier]||specifier,context)
+}})
+const url='postgres://postgres:school_local_fixture@127.0.0.1:55683/postgres'
+const sql=postgres(url,{prepare:false,connect_timeout:3,idle_timeout:1})
+const {privateKey}=generateKeyPairSync('ec',{namedCurve:'P-256'})
+const env={SUPABASE_URL:'http://127.0.0.1:54321',SUPABASE_DB_URL:url,PEPPER_DB_SSL:'disable',
+  GOOGLE_CLIENT_ID:'fixture',GOOGLE_CLIENT_SECRET:'fixture',PEPPER_APNS_KEY_ID:'fixture',
+  PEPPER_APNS_KEY:privateKey.export({type:'pkcs8',format:'pem'}),PEPPER_PICKUP_WORKER_KEY:'local-only-'.repeat(4)}
+let handler
+globalThis.Deno={env:{get:key=>env[key]},serve:fn=>{handler=fn}}
+const pushes=[]
+let rejectPush=false
+const messageId=randomUUID()
+const deliveryDay=(await sql`select ((now() at time zone 'America/Los_Angeles')::date+i)::text as day
+  from generate_series(2,6) i where extract(isodow from (now() at time zone 'America/Los_Angeles')::date+i)<6
+  order by i desc limit 1`)[0].day
+const date=deliveryDay.split('-').reverse()
+const usDate=[date[1],date[0],date[2]].join('/')
+const mail={id:messageId,threadId:messageId,internalDate:String(Date.now()),payload:{mimeType:'text/plain',
+  headers:[{name:'Subject',value:'Harbor Elementary · minimum day private memo'},{name:'From',value:'School office'}],
+  body:{data:Buffer.from('Students will be dismissed at noon on '+usDate+' instead of 3 PM.').toString('base64url')}}}
+globalThis.fetch=async (input,init)=>{
+  const {hostname,pathname}=new URL(input)
+  if(hostname==='127.0.0.1' && pathname.endsWith('/pepper-integrations'))return integration(new Request(input,init))
+  if(hostname==='oauth2.googleapis.com')return Response.json({access_token:'fixture',scope:'openid email https://www.googleapis.com/auth/gmail.readonly'})
+  if(hostname==='openidconnect.googleapis.com')return Response.json({sub:messageId,email:'test@example.invalid',email_verified:true})
+  if(hostname==='gmail.googleapis.com'){
+    assert.equal(init.method,'GET')
+    return Response.json(pathname.endsWith('/messages')?{messages:[{id:mail.id}]}:mail)
+  }
+  if(hostname==='api.push.apple.com'){
+    assert.doesNotMatch(init.body,/private memo|Harbor|example.invalid|School office|StudentOne/)
+    assert.equal(init.headers['apns-topic'],'com.dkanneman.pepper')
+    if(rejectPush)return new Response(null,{status:503})
+    pushes.push(pathname.split('/').pop())
+    return new Response(null,{status:200})
+  }
+  throw Error('External requests blocked')
+}
+await import('../functions/pepper-integrations/index.ts')
+const integration=handler
+await import('../functions/pepper-horizon/index.ts')
+const horizon=handler
+await import('../functions/pepper-family-api/index.ts')
+const api=handler
+const call=async(member,action,data={},expect=200,fn=api)=>{
+  const response=await fn(new Request('http://127.0.0.1:54321',{method:'POST',headers:{'x-pepper-session':member.token},body:JSON.stringify({action,...data})}))
+  const body=await response.json()
+  assert.equal(response.status,expect,JSON.stringify(body))
+  return body
+}
+test('synthetic Gmail through private review, changed ride, acceptance, re-open and participant alerts',async t=>{
+  const [home,other]=await sql`insert into public.households(slug,name) values(${randomUUID()},'[PEPPER TEST]'),(${randomUUID()},'[PEPPER TEST]') returning id`
+  async function member(name,role,h=home){
+    const [person]=await sql`insert into public.household_members(household_id,slug,display_name,role)
+      values(${h.id},${name.toLowerCase()+messageId},${name},${role}) returning id,slug`
+    const [session]=await sql`insert into public.member_sessions(member_id) values(${person.id}) returning token,session_id`
+    const token=randomUUID().replaceAll('-','').repeat(2)
+    await call(session,'pickup_device',{token})
+    return {...session,...person,device:token}
+  }
+  const mom=await member('ParentOne','adult_admin'),dad=await member('ParentTwo','adult'),kid=await member('StudentOne','teen')
+  const usual=await member('UsualDriver','adult')
+  const sibling=await member('Sibling','child'), outsider=await member('Elsewhere','adult',other)
+  const [profile]=await sql`insert into private.school_profiles(household_id,student_member_id,academic_year,school_name,district_name,normal_dismissal_local,first_day,last_day,source_label,source_url,source_checked_on)
+    values(${home.id},${kid.id},'2026-27','Harbor Elementary','Test district','15:00',current_date-30,current_date+40,'fixture','https://example.invalid',current_date) returning id`
+  await sql`insert into private.school_schedule_rules(school_profile_id,rule_kind,title,days_of_week,dismissal_local,starts_on,ends_on,source_label,source_url,source_checked_on)
+    values(${profile.id},'normal_day','Standard',array[0,1,2,3,4,5,6]::smallint[],'15:00',current_date-30,current_date+40,'test','https://example.invalid',current_date)`
+  const [ride]=await sql`insert into public.events(household_id,title,kind,person_slug,visibility,owner_member_id,transport_owner_member_id,starts_at,ends_at)
+    values(${home.id},'[PEPPER TEST] Pickup','school_pickup',${kid.slug},'household',${mom.id},${dad.id},
+      (${deliveryDay}::date+time '15:00') at time zone 'America/Los_Angeles',(${deliveryDay}::date+time '15:15') at time zone 'America/Los_Angeles') returning id`
+  await sql`update public.events set transport_status='confirmed',revision=2 where id=${ride.id}`
+  await sql`delete from private.pickup_alerts where event_id=${ride.id}`
+  const [connection]=await sql`insert into private.planning_source_connections(member_id,household_id,capability,subject,email,scopes,vault_secret_id,status)
+    values(${mom.id},${home.id},'gmail',${messageId},'test@example.invalid','openid email https://www.googleapis.com/auth/gmail.readonly',vault.create_secret('local fixture'),'connected') returning id`
+  await sql`insert into private.family_routines(household_id,person_slug,title,location,days_of_week,starts_local,kind,transport_owner_member_id)
+    values(${home.id},${kid.slug},'Routine pickup','East gate',array[0,1,2,3,4,5,6]::smallint[],'15:00','school_pickup',${usual.id})`
+  await t.test('scanning twice alerts only recipient, never changes the old ride',async()=>{
+    await call(mom,'source_sync',{capability:'gmail'})
+    await call(mom,'school_scan')
+    assert.deepEqual(pushes,[mom.device])
+    for(const person of [dad,kid,outsider,sibling])assert.equal((await call(person,'pickup_feed')).notices.length,0)
+    assert.equal((await sql`select revision from public.events where id=${ride.id}`)[0].revision,'2')
+  })
+  const {notices}=await call(mom,'pickup_feed')
+  assert.equal(notices.length,1)
+  const notice=notices[0]
+  assert.deepEqual(notice.hint,{date:deliveryDay,time:'12:00',student_id:kid.id})
+  const choice={...notice.hint,notice_id:notice.id,driver_id:dad.id}
+  await t.test('other adults, minors and other households cannot approve or direct the private email',async()=>{
+    for(const person of [dad,kid,sibling,outsider])await call(person,'school_apply',choice,403)
+    await call(mom,'school_preview',{...choice,driver_id:outsider.id},409)
+    await call(mom,'school_preview',{...choice,driver_id:kid.id},409)
+    await sql`insert into private.school_schedule_exceptions
+      (school_profile_id,exception_date,exception_type,title,attendance_required,source_label,source_url,source_checked_on)
+      values(${profile.id},${deliveryDay}::date+1,'no_school','Closed',false,'Official','https://example.invalid',current_date)`
+    const [closed]=await sql`select (${deliveryDay}::date+1)::text as day`
+    await call(mom,'school_preview',{...choice,date:closed.day},409)
+  })
+  await t.test('ignoring a possible change persists without a pickup or new request on replay',async()=>{
+    const original=mail.id
+    mail.id=randomUUID()
+    await call(mom,'school_scan')
+    const ignored=(await call(mom,'pickup_feed')).notices.find(n=>n.id!==notice.id)
+    await call(mom,'school_ignore',{notice_id:ignored.id})
+    await call(mom,'school_scan')
+    assert.deepEqual((await call(mom,'pickup_feed')).notices.map(n=>n.id),[notice.id])
+    await call(mom,'school_apply',{...choice,notice_id:ignored.id},409)
+    assert.equal((await sql`select revision from public.events where id=${ride.id}`)[0].revision,'2')
+    mail.id=original
+    assert.deepEqual(pushes,[mom.device,mom.device])
+  })
+  const [conflict]=await sql`insert into public.events(household_id,title,kind,starts_at,ends_at,owner_member_id,visibility)
+    values(${home.id},'[PEPPER TEST] Conflict','event',(${deliveryDay}::date+time '11:30') at time zone 'America/Los_Angeles',
+    (${deliveryDay}::date+time '12:30') at time zone 'America/Los_Angeles',${dad.id},'household') returning id`
+  const {version,preview}=await call(mom,'school_preview',choice)
+  assert.equal(preview.busy,true)
+  await t.test('review is bound to the actual input and replayed once, without false coverage',async()=>{
+    await call(mom,'school_apply',{...choice,version,time:'13:30'},409)
+    const requests=await Promise.all([1,2].map(()=>call(mom,'school_apply',{...choice,version})))
+    assert.equal(requests.filter(r=>r.replay).length,1)
+    await call(mom,'school_apply',{...choice,version,driver_id:mom.id},409)
+    assert.equal(requests[0].event_id,ride.id)
+    assert.deepEqual(pushes.slice(2).sort(),[mom.device,dad.device,kid.device].sort())
+    const rows=await sql`select revision,transport_status,(starts_at at time zone 'America/Los_Angeles')::time::text as actual_time,
+      ends_at-starts_at=interval '15 minutes' duration_ok from public.events where household_id=${home.id} and kind='school_pickup'`
+    assert.deepEqual([...rows],[{revision:'3',transport_status:'assigned',actual_time:'12:00:00',duration_ok:true}])
+    assert.equal((await sql`select dismissal_local::text as time from private.resolve_school_schedule(${home.id},${deliveryDay},${deliveryDay})`)[0].time,'12:00:00')
+    await sql`update public.events set status='canceled' where id=${conflict.id}`
+  })
+  const accept={id:ride.id,item_type:'event',operation:'accept',expected_revision:3,mutation_id:randomUUID()}
+  await t.test('only the driver accepts the revised time, including after retry',async()=>{
+    await call(mom,'item_update',accept,403)
+    await call(dad,'item_update',{...accept,expected_revision:2},409)
+    rejectPush=true
+    await call(dad,'item_update',accept)
+    assert.equal(pushes.length,5)
+    assert.equal((await call(dad,'item_update',accept)).idempotent_replay,true)
+    await sql`update private.pickup_push p set retry_at=now() from private.pickup_alerts a
+      where a.id=p.alert_id and a.event_id=${ride.id} and p.accepted_at is null`
+    rejectPush=false
+    await call(mom,'school_scan',{},200,integration)
+    assert.deepEqual(pushes.slice(5).sort(),[mom.device,dad.device,kid.device].sort())
+    for(const person of [mom,kid,dad]){
+      const feed=await call(person,'pickup_feed')
+      assert.equal(feed.rides.length,1)
+      assert.equal(feed.rides[0].transport_status,'confirmed')
+      assert.equal(feed.rides[0].revision,4)
+      assert.doesNotMatch(JSON.stringify(feed),/private memo|School office|example.invalid/)
+    }
+    for(const person of [sibling,outsider])assert.equal((await call(person,'pickup_feed')).rides.length,0)
+  })
+  await t.test('a second time change invalidates the previous confirmation',async()=>{
+    await sql`update public.events set starts_at=starts_at+interval '3 hours',ends_at=ends_at+interval '3 hours' where id=${ride.id}`
+    const {rides}=await call(kid,'pickup_feed')
+    assert.equal(rides[0].transport_status,'assigned')
+    assert.equal(rides[0].revision,5)
+    await call(dad,'item_update',{...accept,mutation_id:randomUUID(),expected_revision:4},409)
+  })
+  await t.test('worker needs authorization and opt-in, then scans one account with a cooldown',async()=>{
+    const tick=async (key,expected=200)=>{
+      const r=await integration(new Request('http://127.0.0.1:54321',{method:'POST',headers:{'x-pepper-pickup-worker':key}}))
+      assert.equal(r.status,expected)
+      return r.json()
+    }
+    await tick('invalid',401)
+    const worker=env.PEPPER_PICKUP_WORKER_KEY
+    assert.equal((await tick(worker)).scan.checked,false)
+    await call(kid,'school_auto_check',{enabled:true},403)
+    await call(mom,'school_auto_check',{enabled:true})
+    mail.id=randomUUID()
+    mail.threadId=mail.id
+    mail.payload.body.data=Buffer.from('Dismissal tomorrow at 1:30 pm.').toString('base64url')
+    await sql`update private.planning_source_connections set school_attempted_at=null where id=${connection.id}`
+    assert.equal((await tick(worker)).scan.checked,true)
+    assert.equal((await tick(worker)).scan.checked,false)
+    await call(mom,'school_auto_check',{enabled:false})
+    assert.equal((await call(mom,'pickup_feed')).notices.length,1)
+  })
+  await t.test('routine only becomes one ride, decline reopens coverage, new adult confirms and student acknowledges',async()=>{
+    const [second]=(await call(mom,'pickup_feed')).notices
+    const plan={...second.hint,driver_id:dad.id,notice_id:second.id}
+    const preview=await call(mom,'school_preview',plan)
+    assert.equal(preview.preview.previous_driver,'UsualDriver')
+    assert.equal(preview.preview.location,'East gate')
+    const count=pushes.length
+    const {event_id:id}=await call(mom,'school_apply',{...plan,version:preview.version})
+    assert.deepEqual(pushes.slice(count).sort(),[mom.device,dad.device,kid.device,usual.device].sort())
+    assert.notEqual(id,ride.id)
+    const change=(member,operation,revision,owner)=>call(member,'item_update',{item_type:'event',operation,id,
+      expected_revision:revision,mutation_id:randomUUID(),owner_member_id:owner})
+    const status=async member=>(await call(member,'pickup_feed')).rides.find(r=>r.id===id)
+    assert.equal((await status(dad)).revision,1)
+    await change(dad,'assign',1,null)
+    assert.equal((await status(mom)).transport_status,'unassigned')
+    await change(mom,'assign',2,mom.id)
+    await change(mom,'accept',3)
+    const confirmation=await status(kid)
+    assert.equal(confirmation.recipients,null)
+    assert.equal(confirmation.transport_status,'confirmed')
+    assert.equal(confirmation.driver_id,mom.id)
+    await call(sibling,'pickup_seen',{alert_id:confirmation.alert_id})
+    assert.equal((await status(kid)).seen_at,null)
+    await call(kid,'pickup_seen',{alert_id:confirmation.alert_id})
+    assert.ok((await status(kid)).seen_at)
+    assert.ok((await status(mom)).recipients.find(r=>r.name==='StudentOne').acknowledged)
+    assert.equal((await sql`select count(*)::int n from public.events where household_id=${home.id} and kind='school_pickup'`)[0].n,2)
+    assert.equal((await sql`select count(*)::int n from private.school_schedule_exceptions where school_profile_id=${profile.id}
+      and exception_type='special_schedule'`)[0].n,2)
+    assert.equal((await sql`select count(*)::int n from private.school_schedule_exceptions where school_profile_id=${profile.id}
+      and exception_type='no_school' and not attendance_required`)[0].n,1)
+    assert.equal((await call(sibling,'pickup_feed')).rides.length,0)
+    const {days}=await call(mom,'week',{},200,horizon)
+    const pickups=days.find(d=>d.date===plan.date).items.filter(i=>i.kind==='school_pickup'||i.kind==='school_schedule')
+    assert.equal(pickups.length,1)
+    assert.equal(pickups[0].id,id)
+    assert.equal(pickups[0].transport_status,'confirmed')
+    assert.equal(pickups[0].item_type,'event')
+    assert.ok(days.some(d=>d.items.some(i=>i.title==='Routine pickup')))
+  })
+  if(process.env.PEPPER_PICKUP_BROWSER==='1'){
+    await t.test('phone-width private review, pickup request, driver confirmation and acknowledgement',async()=>{
+      mail.id=randomUUID()
+      mail.threadId=mail.id
+      mail.payload.body.data=Buffer.from('Early release at noon on '+usDate).toString('base64url')
+      await call(mom,'school_scan')
+      const {phoneFlow}=await import('./school_pickup_browser.mjs')
+      await phoneFlow({mom,dad,kid,call})
+    })
+  }
+  await sql`update public.member_sessions set revoked_at=now() where session_id=${dad.session_id}`
+  await call(dad,'pickup_feed',{},401)
+  assert.ok(connection.id)
+})
+test.after(async()=>{await sql.end()})

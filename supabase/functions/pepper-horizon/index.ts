@@ -1,7 +1,8 @@
 import postgres from 'npm:postgres@3.4.7'
 
-const sql = postgres(Deno.env.get('SUPABASE_DB_URL')!, {
-  ssl: 'require',
+const database = Deno.env.get('SUPABASE_DB_URL')!
+const sql = postgres(database, {
+  ssl: Deno.env.get('PEPPER_DB_SSL') === 'disable' && new URL(database).hostname === '127.0.0.1' ? false : 'require',
   prepare: false,
   max: 1,
   idle_timeout: 20,
@@ -140,6 +141,7 @@ async function member(req: Request) {
     where s.token = ${token}::uuid
       and s.revoked_at is null
       and s.expires_at > now()
+      and m.active and m.removed_at is null
     limit 1
   `
   return rows[0] || null
@@ -303,12 +305,12 @@ Deno.serve(async (req: Request) => {
       const namedScheduleChange = /(minimum day|early (release|dismissal)|finals?|no school)/.test(eventText)
       const sameDismissal = schedule?.dismissal_at
         && Math.abs(+new Date(event.starts_at) - +new Date(schedule.dismissal_at)) <= 30 * 60 * 1000
-      const canonicalSchoolChange = schedule?.resolution_level !== 'normal_rule'
+      const canonicalSchoolChange = schedule && schedule.resolution_level !== 'normal_rule'
         && (namedScheduleChange || sameDismissal)
       if (canonicalSchoolChange) actualSchoolKeys.add(schoolKey)
       return {
         ...event,
-        item_type: canonicalSchoolChange ? 'school_schedule' : 'event',
+        item_type: canonicalSchoolChange && event.kind !== 'school_pickup' ? 'school_schedule' : 'event',
         date,
         transport_owner_name: memberName(event.transport_owner_member_id),
         schedule_kind: canonicalSchoolChange ? schedule.schedule_kind : null,
@@ -317,7 +319,7 @@ Deno.serve(async (req: Request) => {
         detail: canonicalSchoolChange
           ? schedule.schedule_kind === 'no_school'
             ? `${schedule.display_name} has no school. School transportation routines are removed.`
-            : `${schedule.display_name} dismisses at ${timeLabel(schedule.dismissal_at)}. The official schedule replaces the normal pickup time.`
+            : `${schedule.display_name} dismisses at ${timeLabel(schedule.dismissal_at)}. This replaces the normal pickup time.`
           : null,
       }
     })
@@ -328,6 +330,10 @@ Deno.serve(async (req: Request) => {
       ) as any
       const schoolRoutine = ['school_dropoff', 'school_pickup'].includes(routine.kind)
       if (schoolRoutine && schedule?.schedule_kind === 'no_school') return []
+      if (routine.kind === 'school_pickup' && actual.some(event =>
+        event.kind === 'school_pickup' && event.person_slug === routine.person_slug &&
+        event.date === routine.occurrence_date && event.visibility === 'household'
+      )) return []
 
       const pickupOverride = routine.kind === 'school_pickup' && schedule?.dismissal_at
       return [{

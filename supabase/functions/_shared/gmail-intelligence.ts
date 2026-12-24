@@ -211,7 +211,7 @@ export function extractGmailContent(message: GmailRawMessage) {
         filename: filename || 'attachment',
         mimeType: mimeType || 'application/octet-stream',
         attachmentId,
-        size: Number.isFinite(Number(part?.body?.size)) ? Number(part.body.size) : null,
+        size: Number.isFinite(Number(part?.body?.size)) ? Number(part.body?.size) : null,
       })
     } else if (data && mimeType === 'text/plain') {
       plain.push(decodeBase64Url(data))

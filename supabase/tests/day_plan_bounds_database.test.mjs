@@ -33,6 +33,14 @@ test('actual day-plan SQL uses Pacific midnight across PDT, PST and both DST tra
     ],emails:[{id:'mail',subject:'[PEPPER TEST] please confirm',action_score:8,reason:'Suggested: respond to an explicit request'}]})
     assert.equal(plan.counts.events,3)
     assert.equal(plan.counts.emails,1)
-    assert.ok(Date.parse(plan.items.find(item=>item.kind==='email').scheduled_for)>Date.parse('2026-10-01T00:00:00Z'))
+    // The evening commitment crosses UTC midnight but still belongs to this local day.
+    const evening=plan.items.find(item=>item.record_id==='evening')
+    assert.equal(evening.scheduled_for,'2026-10-01T01:30:00Z')
+    assert.equal(evening.plan_tier,'fixed')
+    const mail=plan.items.find(item=>item.kind==='email')
+    assert.equal(mail.record_id,'mail')
+    assert.equal(mail.plan_tier,'optional')
+    assert.equal(mail.scheduled_for,null)
+    assert.equal(mail.ends_at,null)
   } finally {await sql.end()}
 })

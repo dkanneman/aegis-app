@@ -1,5 +1,6 @@
 import postgres from 'npm:postgres@3.4.7'
-import {beginReadSource,readSourceStatus,discoverReadCalendars,selectReadCalendars,syncReadSource,disconnectReadSource} from '../_shared/planning-source-runtime.ts'
+import {sendPickupAlerts} from '../_shared/pickup-push.ts'
+import {beginReadSource,readSourceStatus,discoverReadCalendars,selectReadCalendars,syncReadSource,disconnectReadSource,scanSchoolMail} from '../_shared/planning-source-runtime.ts'
 
 const SUPABASE_URL=Deno.env.get('SUPABASE_URL')||''
 const DATABASE_URL=Deno.env.get('SUPABASE_DB_URL')||''
@@ -53,6 +54,16 @@ async function pairHealth(member:Member,client:unknown){
 Deno.serve(async(req:Request)=>{
   if(req.method==='OPTIONS')return new Response(null,{status:204,headers:headers(req)})
   if(req.method!=='POST')return json(req,{error:'Method not allowed.'},405)
+  // Optional server schedule only. A publishable API key or member session
+  // cannot authorize unattended Gmail reads for other people.
+  const workerKey=Deno.env.get('PEPPER_PICKUP_WORKER_KEY')
+  if(workerKey && workerKey.length>=32 && req.headers.get('x-pepper-pickup-worker')===workerKey){
+    try{
+      const scan=await scanSchoolMail(sql,readConfig).catch(()=>({checked:false,error:'School scan failed'}))
+      const push=await sendPickupAlerts(sql)
+      return json(req,{scan,push},'error' in scan?503:200)
+    }catch{return json(req,{error:'Pickup delivery unavailable.'},503)}
+  }
   const member=await memberFromSession(req.headers.get('x-pepper-session')||'')
   if(!member)return json(req,{error:'Unlock Pepper again to continue.'},401)
   let body:Record<string,unknown>={};try{body=await req.json();if(!body||typeof body!=='object'||Array.isArray(body))throw new Error('Invalid body')}catch{return json(req,{error:'Invalid request.'},400)}
@@ -63,15 +74,36 @@ Deno.serve(async(req:Request)=>{
       const gmail=sources.gmail
       return json(req,{ok:true,apple_health:legacy.apple_health,sources,gmail:{configured:configured(),connected:gmail?.status==='connected',status:gmail?.status==='connected'?'connected_and_current':gmail?.status||'not_connected',metadata:{email:gmail?.email},last_successful_scan_at:gmail?.last_success_at,last_error:gmail?.last_error}})
     }
+    if(body.action==='school_auto_check'){
+      if(!['adult','adult_admin'].includes(member.role))return json(req,{error:'Parent access required.'},403)
+      if(typeof body.enabled!=='boolean')return json(req,{error:'Choose whether to check for school updates.'},400)
+      if(body.enabled && (!workerKey || workerKey.length<32))return json(req,{error:'Automatic checks are unavailable. Use Check school email.'},503)
+      const changed=await sql`update private.planning_source_connections set school_auto_check=${body.enabled}
+        where household_id=${member.household_id} and member_id=${member.id} and capability='gmail' and status<>'disconnected' returning id`
+      if(!changed.length)return json(req,{error:'Connect your own Gmail first.'},409)
+      return json(req,{ok:true})
+    }
+    if(body.action==='school_scan'){
+      if(!['adult','adult_admin'].includes(member.role))return json(req,{error:'Parent access required.'},403)
+      const scan=await scanSchoolMail(sql,readConfig,member.id)
+      await sendPickupAlerts(sql,member.household_id).catch(()=>null)
+      return json(req,{ok:true,...scan})
+    }
     if(body.action==='gmail_start'||body.action==='calendar_read_start')return json(req,{ok:true,authorization_url:await beginReadSource(sql,member,body.action==='gmail_start'?'gmail':'calendar_read',body.return_target,readConfig)})
     if(body.action==='source_calendars')return json(req,{ok:true,...await discoverReadCalendars(sql,member,readConfig)})
     if(body.action==='source_select')return json(req,await selectReadCalendars(sql,member,body.calendar_ids,readConfig))
     if(body.action==='source_sync'||body.action==='source_disconnect'){
       if(body.capability!=='gmail'&&body.capability!=='calendar_read')return json(req,{error:'Unknown read source.'},400)
       if(body.action==='source_disconnect')return json(req,await disconnectReadSource(sql,member,body.capability))
-      return json(req,await syncReadSource(sql,member,body.capability,readConfig))
+      const result=await syncReadSource(sql,member,body.capability,readConfig)
+      if(body.capability==='gmail')await sendPickupAlerts(sql,member.household_id).catch(()=>null)
+      return json(req,result)
     }
     if(body.action==='health_pair')return json(req,{ok:true,...await pairHealth(member,body.client)})
     return json(req,{error:'Unknown integration action.'},400)
-  }catch(error){return json(req,{error:error instanceof Error?error.message:'Connection failed.'},Number((error as {status?:number})?.status||500))}
+  }catch(error){
+    const status=Number((error as {status?:number})?.status||500)
+    if(String(body.action).startsWith('school_') && status===500)return json(req,{error:'School check failed. Check Gmail directly and retry.'},503)
+    return json(req,{error:error instanceof Error?error.message:'Connection failed.'},status)
+  }
 })
