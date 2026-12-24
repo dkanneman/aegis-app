@@ -66,7 +66,7 @@ export function PickupSettings({ native, canScan, call, source, reload }: {
           setMessage(cause instanceof Error ? cause.message : "Search failed. Check school email directly.");
         } finally { setBusy(false); }
       }}><RefreshCw size={16} /> {busy ? "Checking…" : "Check school email"}</button>}
-      {canScan && <button type="button" disabled={busy} aria-pressed={Boolean(source?.school_auto_check)} onClick={async () => {
+      {canScan && (source?.school_checks_available || source?.school_auto_check) && <button type="button" disabled={busy} aria-pressed={Boolean(source?.school_auto_check)} onClick={async () => {
         setBusy(true);
         try {
           await call({action:"school_auto_check", enabled:!source?.school_auto_check});
@@ -77,6 +77,7 @@ export function PickupSettings({ native, canScan, call, source, reload }: {
         } finally { setBusy(false); }
       }}>{source?.school_auto_check ? "Stop automatic school checks" : "Allow automatic school checks"}</button>}
     </div>
+    {canScan && !source?.school_checks_available && <p>Automatic checks are off. Tap Check school email to look for changes.</p>}
     {message && <p role="status">{message}</p>}
   </section>;
 }

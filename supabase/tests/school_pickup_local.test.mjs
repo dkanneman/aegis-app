@@ -1,6 +1,7 @@
 // Exact loopback-only disposable database. No real Google or Apple requests.
 import assert from 'node:assert/strict'
 import {registerHooks} from 'node:module'
+import {readFile} from 'node:fs/promises'
 import {randomUUID,generateKeyPairSync} from 'node:crypto'
 import test from 'node:test'
 import postgres from 'postgres'
@@ -58,6 +59,15 @@ const call=async(member,action,data={},expect=200,fn=api)=>{
   return body
 }
 test('synthetic Gmail through private review, changed ride, acceptance, re-open and participant alerts',async t=>{
+  // Connections also reads two older tables supplied by the preview baseline.
+  // Load their real definitions, without any rows, only in this loopback fixture.
+  const foundation=await readFile(new URL('../preview/20260901093000_preview_runtime_foundation.sql',import.meta.url),'utf8')
+  for(const table of ['integration_connections','health_daily_metrics']){
+    const ddl=foundation.split(';').map(s=>s.trim()).find(s=>s.startsWith('create table if not exists public.'+table+' ('))
+    assert.ok(ddl)
+    await sql.unsafe(ddl)
+    await sql`alter table public.${sql(table)} enable row level security`
+  }
   const [home,other]=await sql`insert into public.households(slug,name) values(${randomUUID()},'[PEPPER TEST]'),(${randomUUID()},'[PEPPER TEST]') returning id`
   async function member(name,role,h=home){
     const [person]=await sql`insert into public.household_members(household_id,slug,display_name,role)
@@ -190,6 +200,12 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     const worker=env.PEPPER_PICKUP_WORKER_KEY
     assert.equal((await tick(worker)).scan.checked,false)
     await call(kid,'school_auto_check',{enabled:true},403)
+    const available=async()=> (await call(mom,'status',{},200,integration)).sources.gmail.school_checks_available
+    assert.equal(await available(),false)
+    await call(mom,'school_auto_check',{enabled:true},503)
+    assert.equal((await sql`select school_auto_check from private.planning_source_connections where id=${connection.id}`)[0].school_auto_check,false)
+    await sql`select cron.schedule('pepper-school-pickup','* * * * *','select 1')`
+    assert.equal(await available(),true)
     await call(mom,'school_auto_check',{enabled:true})
     mail.id=randomUUID()
     mail.threadId=mail.id
@@ -197,6 +213,8 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     await sql`update private.planning_source_connections set school_attempted_at=null where id=${connection.id}`
     assert.equal((await tick(worker)).scan.checked,true)
     assert.equal((await tick(worker)).scan.checked,false)
+    await sql`select cron.unschedule('pepper-school-pickup')`
+    assert.equal(await available(),false)
     await call(mom,'school_auto_check',{enabled:false})
     assert.equal((await call(mom,'pickup_feed')).notices.length,1)
   })

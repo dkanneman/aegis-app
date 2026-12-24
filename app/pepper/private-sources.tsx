@@ -9,6 +9,7 @@ export type PrivateSource = {
   last_success_at?: string | null;
   last_error?: string | null;
   school_auto_check?: boolean;
+  school_checks_available?: boolean;
   school_checked_at?: string | null;
   selected_calendars?: Array<{ id: string; summary: string }>;
 };

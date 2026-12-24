@@ -27,6 +27,17 @@ function randomToken(bytes=32){const value=new Uint8Array(bytes);crypto.getRando
 async function digest(value:string){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));return Array.from(new Uint8Array(bytes)).map(x=>x.toString(16).padStart(2,'0')).join('')}
 function configured(){return Boolean(GOOGLE_CLIENT_ID&&GOOGLE_CLIENT_SECRET)}
 
+async function schoolChecksAvailable(){
+  if((Deno.env.get('PEPPER_PICKUP_WORKER_KEY')||'').length<32)return false
+  // The key alone does not prove a schedule exists or that it can reach us.
+  try{
+    const rows=await sql`select 1 from cron.job where jobname='pepper-school-pickup' and active
+      and exists (select from private.pickup_worker_tick where singleton
+        and (ticket_hash is null or expires_at>clock_timestamp())) limit 1`
+    return rows.length>0
+  }catch{return false}
+}
+
 async function memberFromSession(token:string){
   if(!UUID.test(token))return null
   const rows=await sql<Member[]>`select m.id,m.household_id,m.slug,m.display_name,m.role,s.session_id from public.member_sessions s join public.household_members m on m.id=s.member_id where s.token=${token}::uuid and s.revoked_at is null and s.expires_at>now() and m.active and m.removed_at is null limit 1`
@@ -84,12 +95,15 @@ Deno.serve(async(req:Request)=>{
       const legacy=await status(member)
       const sources=await readSourceStatus(sql,member)
       const gmail=sources.gmail
+      if(gmail && ['adult','adult_admin'].includes(member.role)){
+        sources.gmail={...gmail,school_checks_available:await schoolChecksAvailable()}
+      }
       return json(req,{ok:true,apple_health:legacy.apple_health,sources,gmail:{configured:configured(),connected:gmail?.status==='connected',status:gmail?.status==='connected'?'connected_and_current':gmail?.status||'not_connected',metadata:{email:gmail?.email},last_successful_scan_at:gmail?.last_success_at,last_error:gmail?.last_error}})
     }
     if(body.action==='school_auto_check'){
       if(!['adult','adult_admin'].includes(member.role))return json(req,{error:'Parent access required.'},403)
       if(typeof body.enabled!=='boolean')return json(req,{error:'Choose whether to check for school updates.'},400)
-      if(body.enabled && (!workerKey || workerKey.length<32))return json(req,{error:'Automatic checks are unavailable. Use Check school email.'},503)
+      if(body.enabled && !await schoolChecksAvailable())return json(req,{error:'Automatic checks are unavailable. Use Check school email.'},503)
       const changed=await sql`update private.planning_source_connections set school_auto_check=${body.enabled}
         where household_id=${member.household_id} and member_id=${member.id} and capability='gmail' and status<>'disconnected' returning id`
       if(!changed.length)return json(req,{error:'Connect your own Gmail first.'},409)
