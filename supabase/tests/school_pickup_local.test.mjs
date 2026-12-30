@@ -353,6 +353,165 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
       await phoneFlow({mom,dad,kid,call})
     })
   }
+  const [{today,tomorrow}]=await sql`select (now() at time zone 'America/Los_Angeles')::date::text as today,
+    ((now() at time zone 'America/Los_Angeles')::date+1)::text as tomorrow`
+  const [practice,rideRequest]=await sql`insert into public.events
+    (household_id,title,person_slug,kind,starts_at,location,preparation_instructions,owner_member_id,visibility)
+    values
+    (${home.id},'Track practice',${kid.slug},'event',(${tomorrow}::date+time '08:15') at time zone 'America/Los_Angeles',
+      'West field','Bring: water bottle, track shoes',${mom.id},'household'),
+    (${home.id},'School pickup',${kid.slug},'school_pickup',(${tomorrow}::date+time '12:15') at time zone 'America/Los_Angeles',
+      'Front gate',null,${mom.id},'household'),
+    (${home.id},'Private appointment',${kid.slug},'event',now(),null,null,${mom.id},'private'),
+    (${other.id},'Outside event',${kid.slug},'event',now(),null,null,${outsider.id},'household'),
+    (${home.id},'Dentist',${sibling.slug},'event',now(),null,null,${dad.id},'household')
+    returning id,revision::int`
+  const [chore]=await sql`insert into public.tasks
+    (household_id,title,owner_member_id,creator_member_id,visibility,due_at,recurrence,classification)
+    values
+    (${home.id},'Walk the dog',${kid.id},${mom.id},'household',now(),'daily','Chore'),
+    (${home.id},'Library book',${kid.id},${mom.id},'household',null,'none','Open'),
+    (${home.id},'Future chore',${kid.id},${mom.id},'household',now()+interval '4 days','weekly','Chore'),
+    (${home.id},'Parent only',${mom.id},${mom.id},'private',now(),'none','Open'),
+    (${home.id},'Feed the fish',${sibling.id},${mom.id},'household',null,'none','Chore') returning id`
+  const mine=()=>call(kid,'my_day',{member_id:mom.id,member_slug:sibling.slug})
+  await t.test('My Day scopes tasks, practices and appointments to the active student and replaces the routine pickup',async()=>{
+    const day=await mine()
+    assert.equal(day.member_id,kid.id)
+    assert.equal(day.today,today)
+    assert.equal(day.events.find(e=>e.id===practice.id).location,'West field')
+    const pickups=day.events.filter(e=>e.kind==='school_pickup')
+    const actual=await sql`select id from public.events where household_id=${home.id} and person_slug=${kid.slug}
+      and kind='school_pickup' and status='confirmed' and deleted_at is null and visibility='household'
+      and (starts_at at time zone 'America/Los_Angeles')::date between ${today} and ${tomorrow}`
+    assert.deepEqual(pickups.filter(e=>e.status!=='routine').map(e=>e.id).sort(),actual.map(e=>e.id).sort())
+    assert.deepEqual(pickups.filter(e=>e.status==='routine').map(e=>e.id.split(':').at(-1)),[today])
+    assert.equal(day.events.find(e=>e.id===rideRequest.id).ride_request,'ask')
+    assert.deepEqual(day.tasks.map(t=>t.title),['Walk the dog','Library book'])
+    assert.doesNotMatch(JSON.stringify(day),/Parent only|Private appointment|Outside event|Dentist|private memo/)
+    const child=await call(sibling,'my_day',{member_id:kid.id})
+    assert.deepEqual(child.events.map(e=>e.title),['Dentist'])
+    assert.deepEqual(child.tasks.map(t=>t.title),['Feed the fish'])
+    await call(mom,'my_day',{},403)
+    await call(sibling,'item_update',{item_type:'task',id:chore.id,operation:'complete'},403)
+    await call({...kid,token:randomUUID()},'my_day',{},401)
+  })
+  await t.test('My Day honors task version conflicts and materializes one successor across undo and retry',async()=>{
+    const current=async()=>(await mine()).tasks.find(t=>t.id===chore.id)
+    const change=(operation,version,status)=>call(kid,'item_update',{item_type:'task',id:chore.id,expected_updated_at:version,operation},status)
+    const v=(await current()).updated_at
+    await change('complete',v)
+    await change('complete',v,409)
+    assert.equal((await current()).status,'completed')
+    await change('reopen',(await current()).updated_at)
+    await change('complete',(await current()).updated_at)
+    const tasks=(await mine()).tasks
+    assert.equal(tasks.filter(t=>t.title==='Walk the dog'&&t.due_date===tomorrow).length,1)
+    assert.equal(tasks.filter(t=>t.title==='Walk the dog'&&t.status==='completed').length,1)
+  })
+  await t.test('Only the student can ask for their own unassigned school ride once per revision',async()=>{
+    await call(sibling,'pickup_request',rideRequest,409)
+    await call(outsider,'pickup_request',rideRequest,403)
+    await call(kid,'pickup_request',practice,409)
+    await call(kid,'pickup_request',{...rideRequest,revision:rideRequest.revision+1},409)
+    assert.equal((await call(mom,'pickup_feed')).rides.some(r=>r.id===rideRequest.id),false)
+    await Promise.all([call(kid,'pickup_request',rideRequest),call(kid,'pickup_request',rideRequest)])
+    assert.equal((await mine()).events.find(e=>e.id===rideRequest.id).ride_request,'requested')
+    for(const parent of [mom,dad])assert.equal((await call(parent,'pickup_feed')).rides.filter(r=>r.id===rideRequest.id).length,1)
+    assert.equal((await call(outsider,'pickup_feed')).rides.length,0)
+    assert.equal((await sql`select id from private.pickup_alerts where event_id=${rideRequest.id}`).length,3)
+    const update=(person,operation,version,driver)=>call(person,'item_update',{item_type:'event',operation,id:rideRequest.id,
+      expected_revision:version,mutation_id:randomUUID(),owner_member_id:driver})
+    await update(mom,'assign',rideRequest.revision,dad.id)
+    await update(dad,'accept',rideRequest.revision+1)
+    await call(kid,'pickup_request',rideRequest,409)
+    const pickup=async()=>(await mine()).events.find(e=>e.id===rideRequest.id)
+    const info=await pickup()
+    assert.equal(info.driver,'ParentTwo')
+    assert.equal(info.transport_status,'confirmed')
+    assert.equal(info.seen_at,null)
+    await call(sibling,'pickup_seen',{alert_id:info.alert_id})
+    assert.equal((await pickup()).seen_at,null)
+    await call(kid,'pickup_seen',{alert_id:info.alert_id})
+    assert.ok((await pickup()).seen_at)
+  })
+  await t.test('Five different chore days, one manual family credit, retries and concurrent parent decisions',async()=>{
+    const child=sibling.id
+    const summaries=async()=>(await call(mom,'family_rewards')).rewards
+    const wallet=async()=>(await summaries()).find(r=>r.id===child)
+    const op=(who,operation,key,code=200)=>call(who,'family_credit',{child,operation,key},code)
+    const assign=async(name)=>(await call(mom,'chore_create',{owner_member_id:child,due_date:today,title:name})).chore
+    const mark=async (task,operation='complete')=>call(sibling,'item_update',{item_type:'task',id:task.id,operation})
+    assert.equal((await wallet()).total,0)
+    const request={owner_member_id:child,due_date:today,title:'Set the table',request_id:randomUUID()}
+    const [{chore:first},{chore:retry}]=await Promise.all([call(mom,'chore_create',request),call(mom,'chore_create',request)])
+    assert.equal(first.id,retry.id)
+    await call(mom,'chore_create',{...request,title:'A different request'},409)
+    const second=await assign('Water plants')
+    await call(sibling,'chore_create',{title:'Self assigned',due_date:today})
+    await call(mom,'chore_create',{title:'Different household',owner_member_id:outsider.id,due_date:today},400)
+    await call(sibling,'item_update',{item_type:'task',id:first.id,operation:'delete'},403)
+    await call(sibling,'item_update',{item_type:'task',id:first.id,operation:'edit',title:'Easy'},403)
+    await mark(first)
+    assert.equal((await wallet()).total,2)
+    assert.equal((await wallet()).done,1)
+    assert.equal((await wallet()).stars.length,0)
+    await mark(second)
+    assert.deepEqual((await wallet()).stars,[today])
+    await mark(first,'reopen')
+    assert.equal((await wallet()).stars.length,0)
+    await mark(first)
+    assert.deepEqual((await call(sibling,'my_day')).rewards.stars,[today])
+    await op(mom,'confirm',today,409)
+    await call(kid,'family_rewards',{},403)
+    // Simulate four previously checked days, plus one old completion with no checkoff receipt.
+    const past=await sql`insert into public.tasks(household_id,owner_member_id,creator_member_id,title,classification,
+        due_at,completed_at,visibility,status)
+      select ${home.id},${child},${mom.id},'Earlier day','Chore',ts,ts,'household','completed'
+      from (select ((${today}::date-i+time '10:00') at time zone 'America/Los_Angeles') ts from generate_series(1,5) i) q
+      returning id,(due_at at time zone 'America/Los_Angeles')::date::text as day`
+    for(const task of past.slice(0,4)){
+      await sql`update public.tasks set completed_at=due_at where id=${task.id}`
+      await sql`insert into public.audit_log(household_id,actor_member_id,event_type,entity_type,entity_id,dedupe_key,summary)
+        values(${home.id},${child},'chore_checked','task',${task.id},${task.day},'Prior test checkoff')`
+    }
+    const stars=(await wallet()).stars
+    assert.equal(stars.length,5)
+    const key=stars.join(',')
+    await op(sibling,'confirm',key,403)
+    await op(outsider,'confirm',key,403)
+    await op(dad,'confirm',[today,today,today,today,today].join(','),409)
+    await Promise.all([op(mom,'confirm',key),op(dad,'confirm',key)])
+    await op(mom,'confirm',key)
+    const confirmed=await wallet()
+    assert.equal(confirmed.unpaid.length,1)
+    assert.equal(confirmed.stars.length,0)
+    assert.equal(confirmed.earned_today,true)
+    const receipt=confirmed.unpaid[0].id
+    await op(kid,'settle',receipt,403)
+    await op(mom,'settle','invalid',409)
+    await Promise.all([op(mom,'settle',receipt),op(dad,'settle',receipt)])
+    await mark(first,'reopen')
+    await mark(first)
+    assert.equal((await wallet()).settled,1)
+    assert.deepEqual((await wallet()).stars,[])
+    assert.equal((await wallet()).unpaid.length,0)
+    assert.equal((await sql`select id from public.audit_log where entity_type='chore_rewards' and entity_id=${child}`).length,2)
+  })
+  if(process.env.PEPPER_PICKUP_BROWSER==='1')await t.test('My Day phone assignment, checkoff, undo, packing and parent progress',async()=>{
+    const {myDayFlow}=await import('./my_day_browser.mjs')
+    const days=await sql`insert into public.tasks(household_id,owner_member_id,creator_member_id,title,classification,
+        due_at,completed_at,visibility,status)
+      select ${home.id},${kid.id},${mom.id},'Past chore','Chore',ts,ts,'household','completed'
+      from (select ((${today}::date-i+time '10:00') at time zone 'America/Los_Angeles') ts from generate_series(1,4) i) q
+      returning id,(due_at at time zone 'America/Los_Angeles')::date::text as day`
+    for(const task of days){
+      await sql`update public.tasks set completed_at=due_at where id=${task.id}`
+      await sql`insert into public.audit_log(household_id,actor_member_id,event_type,entity_type,entity_id,dedupe_key,summary)
+        values(${home.id},${kid.id},'chore_checked','task',${task.id},${task.day},'Prior test checkoff')`
+    }
+    await myDayFlow({mom,kid,sibling,call})
+  })
   await sql`update public.member_sessions set revoked_at=now() where session_id=${dad.session_id}`
   await call(dad,'pickup_feed',{},401)
   assert.ok(connection.id)

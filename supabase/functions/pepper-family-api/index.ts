@@ -12,6 +12,8 @@ import {publicAppointmentSyncResult} from '../aegis-bridge-worker/logic.ts'
 import {calendarMutationActionKey,calendarMutationKind,isAdultHouseholdRole,parseExpectedEventRevision} from '../_shared/calendar-contribution.ts'
 import {sourceItems,readSourceStatus} from '../_shared/planning-source-runtime.ts'
 import {pickupFeed,schoolDecision} from './school-pickup.ts'
+import {studentDay,requestPickup} from './my-day.ts'
+import {familyRewards,recordCheckoff} from './chore-rewards.ts'
 import {pickupDevice,sendPickupAlerts} from '../_shared/pickup-push.ts'
 const DATABASE_SSL=Deno.env.get('PEPPER_DB_SSL')==='disable'?false:'require'
 const sql=postgres(Deno.env.get('SUPABASE_DB_URL')!,{ssl:DATABASE_SSL,prepare:false,max:1,idle_timeout:20,connect_timeout:10})
@@ -654,6 +656,8 @@ async function generateMealPlan(member:any,body:any){
   })
 }
 async function createChore(member:any,body:any){
+  const requestId=String(body.request_id||'')
+  if(requestId&&!UUID.test(requestId))throw Object.assign(new Error('Reopen Add a chore.'),{status:400})
   const title=String(body.title||'').trim().slice(0,240)
   const requestedOwner=body.owner_member_id==null?'':String(body.owner_member_id)
   const ownerId=adult(member)?requestedOwner:member.id
@@ -666,13 +670,30 @@ async function createChore(member:any,body:any){
   if(recurrence!=='none'&&!dueDate)throw Object.assign(new Error('Choose the first date for this repeating chore.'),{status:400})
   return sql.begin(async(tx:any)=>{
     await tx`select set_config('pepper.actor_member_id',${member.id}::text,true)`
+    const key=requestId?'chore:'+member.id+':'+requestId:null
+    if(key){
+      await tx`select pg_advisory_xact_lock(hashtextextended(${key},0))`
+      const [existing]=await tx`select t.id,t.title,t.owner_member_id,t.creator_member_id,t.visibility,t.status,
+        t.due_at,t.source,t.updated_at,t.created_at,t.area,t.project,t.priority,t.classification,t.tags,
+        t.notes,t.waiting_on,t.recurrence,t.completed_at,t.next_action,t.deleted_at,
+        (t.due_at at time zone ${TZ})::date::text as due_date
+        from public.audit_log a join public.tasks t on t.id::text=a.entity_id and t.household_id=a.household_id
+        where a.household_id=${member.household_id} and a.actor_member_id=${member.id} and a.event_type='task_created'
+          and a.entity_type='task' and a.dedupe_key=${key} limit 1`
+      if(existing){
+        if(existing.visibility!=='household'||existing.deleted_at||existing.status!=='open'||
+          existing.title!==title||(existing.owner_member_id||'')!==ownerId||(existing.due_date||'')!==dueDate||
+          existing.recurrence!==recurrence)throw Object.assign(new Error('This chore was already added. Refresh to see it.'),{status:409})
+        return {ok:true,chore:existing}
+      }
+    }
     if(ownerId){
       const owners=await tx<any[]>`select id from public.household_members where id=${ownerId}::uuid and household_id=${member.household_id}::uuid and active=true and removed_at is null limit 1`
       if(!owners[0])throw Object.assign(new Error('Choose someone in this household.'),{status:400})
     }
     const rows=await tx<any[]>`insert into public.tasks(household_id,title,owner_member_id,creator_member_id,visibility,status,due_at,source,area,project,classification,tags,recurrence,next_action) values(${member.household_id}::uuid,${title},${ownerId||null}::uuid,${member.id}::uuid,'household','open',(nullif(${dueDate},'')::date+time '17:00') at time zone 'America/Los_Angeles','pepper','Home','Family chores','Chore',array['home','chores']::text[],${recurrence},${title}) returning id,title,owner_member_id,creator_member_id,visibility,status,due_at,source,updated_at,created_at,area,project,classification,tags,recurrence,completed_at,next_action`
     const chore=rows[0]
-    await tx`insert into public.audit_log(household_id,actor_member_id,event_type,entity_type,entity_id,summary) values(${member.household_id}::uuid,${member.id}::uuid,'task_created','task',${chore.id}::uuid,${`${title} added to family chores.`})`
+    await tx`insert into public.audit_log(household_id,actor_member_id,event_type,entity_type,entity_id,summary,dedupe_key) values(${member.household_id}::uuid,${member.id}::uuid,'task_created','task',${chore.id}::uuid,${`${title} added to family chores.`},${key})`
     return {ok:true,chore}
   })
 }
@@ -789,6 +810,7 @@ async function updateDailyPlanTask(member:any,body:any){
     const nextScore=operation==='pin'?Math.max(100,Number(task.priority_score||0)):operation==='lower_priority'?0:Number(task.priority_score||0)
     const nextReason=operation==='pin'?'User pinned':operation==='lower_priority'?'Priority lowered by user':String(task.priority_reason||'')
     const updated=await tx<any[]>`update public.tasks set importance=${nextImportance},waiting_on=${nextWaitingOn},waiting_follow_up_at=${nextWaitingFollowUpAt}::timestamptz,blocked=${nextBlocked},snoozed_until=${nextSnoozedUntil}::timestamptz,dismissed_for_date=${nextDismissedForDate}::date,manually_pinned=${nextPinned},daily_plan_state=${nextPlanState},status=${nextStatus},completed_at=${nextCompletedAt}::timestamptz,priority_score=${nextScore},priority_reason=${nextReason},updated_at=now() where id=${taskId}::uuid and household_id=${member.household_id}::uuid returning id,title,owner_member_id,creator_member_id,visibility,status,due_at,source,area,project,priority,classification,tags,notes,waiting_on,recurrence,completed_at,next_action,deleted_at,updated_at,importance,urgency,deadline_type,due_date_confidence,waiting_follow_up_at,blocked,snoozed_until,dismissed_for_date::text,manually_pinned,daily_plan_state,priority_score,priority_reason,estimated_minutes,priority_classification_confidence`
+    if(operation==='complete'&&task.status!=='completed'&&updated[0]?.classification==='Chore')await recordCheckoff(tx,member,taskId)
     const labels:Record<DailyPlanTaskAction,string>={
       pin:'pinned for today',not_today:'removed from today',snooze_tomorrow:'snoozed until tomorrow',
       snooze_next_week:'snoozed until next week',choose_date:'snoozed to the chosen date',
@@ -862,11 +884,19 @@ async function updateFamilyItem(member:any,body:any){
   const result=await sql.begin(async (tx:any)=>{
     await tx`select set_config('pepper.actor_member_id',${member.id}::text,true)`
     if(itemType==='task'){
-      const rows=await tx<any[]>`select id,title,owner_member_id,creator_member_id,visibility,status from public.tasks where id=${itemId}::uuid and household_id=${member.household_id}::uuid and ((${operation}='restore' and deleted_at is not null) or (${operation}<>'restore' and deleted_at is null)) and updated_at=coalesce(nullif(${expectedUpdatedAt},'')::timestamptz,updated_at) for update`
+      const rows=await tx<any[]>`select id,title,owner_member_id,creator_member_id,visibility,status,classification from public.tasks where id=${itemId}::uuid and household_id=${member.household_id}::uuid and ((${operation}='restore' and deleted_at is not null) or (${operation}<>'restore' and deleted_at is null)) and updated_at=coalesce(nullif(${expectedUpdatedAt},'')::timestamptz,updated_at) for update`
       const item=rows[0]
       if(!item)throw Object.assign(new Error(expectedUpdatedAt?'That task changed somewhere else. Refresh before changing it again.':'Task not found.'),{status:expectedUpdatedAt?409:404})
       const privateAllowed=item.visibility!=='private'||item.owner_member_id===member.id||item.creator_member_id===member.id
       if(!privateAllowed)throw Object.assign(new Error('That task is private.'),{status:403})
+      if(!adult(member)&&item.visibility==='household'&&item.classification==='Chore'&&
+        (item.owner_member_id!==member.id||!['complete','reopen'].includes(operation))){
+        throw Object.assign(new Error('Ask a parent to change the assignment.'),{status:403})
+      }
+      if(item.classification==='Chore'&&((operation==='complete'&&!['open','in_progress'].includes(item.status))||
+         (operation==='reopen'&&item.status!=='completed'))){
+        throw Object.assign(new Error('This chore has changed. Refresh to see its status.'),{status:409})
+      }
       if(operation==='restore'){
         if(!adult(member)&&item.owner_member_id!==member.id&&item.creator_member_id!==member.id)throw Object.assign(new Error('You cannot restore that task.'),{status:403})
         await tx`update public.tasks set status='open',deleted_at=null,deleted_by_member_id=null,completed_at=null,updated_at=now() where id=${itemId}::uuid and household_id=${member.household_id}::uuid`
@@ -904,8 +934,9 @@ async function updateFamilyItem(member:any,body:any){
       }
       const summary=operation==='assign'?`${item.title} was assigned.`:operation==='edit'?`${item.title} details were updated.`:operation==='delete'?`${item.title} was deleted from Pepper.`:`${item.title} was ${operation==='reopen'?'reopened':operation==='restore'?'restored':operation+'ed'}.`
       const auditType=operation==='edit'?'task_edit':operation==='delete'?'task_delete':`task_${operation}`
+      if(operation==='complete'&&item.status!=='completed'&&item.classification==='Chore')await recordCheckoff(tx,member,itemId)
       await tx`insert into public.audit_log(household_id,actor_member_id,event_type,entity_type,entity_id,summary) values(${member.household_id}::uuid,${member.id}::uuid,${auditType},'task',${itemId}::uuid,${summary})`
-    const updatedRows=await tx<any[]>`select id,title,owner_member_id,creator_member_id,visibility,status,due_at,source,(to_jsonb(tasks)->>'source_url') as source_url,(to_jsonb(tasks)->>'source_capture_id') as source_capture_id,area,project,priority,classification,tags,notes,waiting_on,recurrence,completed_at,next_action,deleted_at,updated_at,importance,urgency,deadline_type,due_date_confidence,waiting_follow_up_at,blocked,snoozed_until,dismissed_for_date::text,manually_pinned,daily_plan_state,priority_score,priority_reason,estimated_minutes,priority_classification_confidence from public.tasks where id=${itemId}::uuid and household_id=${member.household_id}::uuid`
+    const updatedRows=await tx<any[]>`select id,title,owner_member_id,creator_member_id,visibility,status,due_at,source,(to_jsonb(tasks)->>'source_url') as source_url,(to_jsonb(tasks)->>'source_capture_id') as source_capture_id,area,project,priority,classification,tags,notes,waiting_on,recurrence,completed_at,next_action,deleted_at,updated_at::text as updated_at,importance,urgency,deadline_type,due_date_confidence,waiting_follow_up_at,blocked,snoozed_until,dismissed_for_date::text,manually_pinned,daily_plan_state,priority_score,priority_reason,estimated_minutes,priority_classification_confidence from public.tasks where id=${itemId}::uuid and household_id=${member.household_id}::uuid`
       return {ok:true,item_type:itemType,id:itemId,operation,item:updatedRows[0]}
     }
     const rows=await tx<any[]>`select id,household_id,title,owner_member_id,visibility,status,transport_owner_member_id,trusted_driver_id,revision,kind,transport_status from public.events where id=${itemId}::uuid and household_id=${member.household_id}::uuid and ((${operation}='restore' and deleted_at is not null) or (${operation}<>'restore' and deleted_at is null)) for update`
@@ -1190,7 +1221,7 @@ async function decideDayPlanWarning(member:{id:string;household_id:string},body:
   }
   return {ok:true,plan:(await memberDayPlan(member,null)).plan}
 }
-Deno.serve(async(req:Request)=>{if(req.method==='OPTIONS')return new Response(null,{status:204,headers:cors(req)});if(req.method==='GET')return json(req,{ok:true,service:'pepper-family-api',version:'2.7',backend:'supabase',frontend:'vercel',capabilities:['progressive_state','section_state','day_plan','day_plan_task_action','chore_create','pin_setup','conflict_resolve','front_seat_update','item_update','item_edit','item_delete','item_restore','meal_upsert','meal_need_upsert','meal_plan_generate','meal_plan_refresh','grocery_create','grocery_update','member_setup_save','member_photo_save','member_photo_remove','trusted_driver_save','trusted_driver_remove','personal_task_create','capture_undo','account_delete']});if(req.method!=='POST')return json(req,{error:'Method not allowed.'},405);let b:any={};try{b=await req.json()}catch{return json(req,{error:'Invalid request.'},400)}const action=String(b?.action||'');try{
+Deno.serve(async(req:Request)=>{if(req.method==='OPTIONS')return new Response(null,{status:204,headers:cors(req)});if(req.method==='GET')return json(req,{ok:true,service:'pepper-family-api',version:'2.7',backend:'supabase',frontend:'vercel',capabilities:['my_day','family_rewards','family_credit','pickup_request','progressive_state','section_state','day_plan','day_plan_task_action','chore_create','pin_setup','conflict_resolve','front_seat_update','item_update','item_edit','item_delete','item_restore','meal_upsert','meal_need_upsert','meal_plan_generate','meal_plan_refresh','grocery_create','grocery_update','member_setup_save','member_photo_save','member_photo_remove','trusted_driver_save','trusted_driver_remove','personal_task_create','capture_undo','account_delete']});if(req.method!=='POST')return json(req,{error:'Method not allowed.'},405);let b:any={};try{b=await req.json()}catch{return json(req,{error:'Invalid request.'},400)}const action=String(b?.action||'');try{
 if(action==='login'){const slug=String(b.member_slug||'').trim().toLowerCase(),pin=String(b.pin||'').trim(),device=String(b.device_label||'Pepper web').slice(0,120);const rows=await sql<any[]>`select public.pepper_start_family_session(${slug},${pin},${device}) as result`;const result=rows[0]?.result||{ok:false,error:'Pepper could not start this session.'};return json(req,result,result.ok?200:401)}
 if(action==='pin_setup'){
   const setupToken=String(b.setup_token||'').trim()
@@ -1204,6 +1235,12 @@ if(action==='pin_setup'){
 const token=req.headers.get('x-pepper-session')||'';const member=await validSession(token);if(!member)return json(req,{error:'Unlock Pepper again to continue.',code:'session_required'},401);await sql`update public.member_sessions set last_seen_at=now() where token=${token}::uuid`;
 if(action==='logout'){await sql`update public.member_sessions set revoked_at=now() where token=${token}::uuid`;return json(req,{ok:true})}
 if(action==='pickup_feed')return json(req,await pickupFeed(sql,member))
+if(action==='my_day')return json(req,await studentDay(sql,member,dateLA(),TZ))
+if(action==='family_rewards'||action==='family_credit')return json(req,await familyRewards(sql,member,dateLA(),b))
+if(action==='pickup_request'){
+  if(!UUID.test(b.id)||!Number.isSafeInteger(b.revision)||b.revision<1)return json(req,{error:'Choose a valid pickup.'},400)
+  return json(req,await requestPickup(sql,member,b.id,b.revision,dateLA(),TZ))
+}
 if(action==='pickup_device'){
   try{return json(req,await pickupDevice(sql,member.session_id,b.token))}
   catch{return json(req,{error:'Device registration failed. Retry from Connections.'},503)}
@@ -1326,6 +1363,8 @@ if(action==='integration_status'){const r=await proxy(INTEGRATIONS,headers,{acti
 return json(req,{error:'Unknown Pepper action.',code:'unknown_action'},400)
 }catch(e){
   const status=typeof (e as any)?.status==='number'?(e as any).status:500
+  if(action==='my_day')return json(req,{error:'Could not load My Day. Refresh and try again.'},status)
+  if(action==='family_rewards'||action==='family_credit')return json(req,{error:status<500&&e instanceof Error?e.message:'Check family rewards again before retrying.'},status)
   if(action.startsWith('pickup_')||action.startsWith('school_')){
     return json(req,{error:status<500&&e instanceof Error?e.message:'Could not verify the school change. Refresh and try again.'},status)
   }

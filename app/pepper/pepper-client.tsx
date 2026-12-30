@@ -3,6 +3,7 @@
 import type { CSSProperties, FormEvent } from "react";
 import { PrivateSources, type PrivateSource } from "./private-sources";
 import { SchoolPickups, PickupSettings } from "./school-pickups";
+import { FamilyChores, MyDay } from "./my-day";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
@@ -568,6 +569,7 @@ type View =
 type LazySection = "chores" | "meals" | "family" | "connections";
 
 type ChoreDraft = {
+  requestId: string;
   title: string;
   ownerMemberId: string;
   dueDate: string;
@@ -1364,8 +1366,10 @@ export function PepperClient() {
   const [newPin, setNewPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
   const [token, setSessionToken] = useState("");
+  const [quickChore, setQuickChore] = useState<string | null>(null);
   const activeSessionRef = useRef("");
   function setToken(value: string) {
+    if(activeSessionRef.current !== value) setQuickChore(null);
     activeSessionRef.current = value;
     setSessionToken(value);
   }
@@ -1392,6 +1396,7 @@ export function PepperClient() {
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [shownPickups, setShownPickups] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [pepperExchange, setPepperExchange] = useState<PepperExchange | null>(null);
   const [dayPlan, setDayPlan] = useState<DailyPlan | null>(null);
@@ -1960,6 +1965,7 @@ export function PepperClient() {
     try {
       const result = await call({
         action: "chore_create",
+        request_id: draft.requestId,
         title: draft.title,
         owner_member_id: draft.ownerMemberId || null,
         due_date: draft.dueDate || null,
@@ -1980,7 +1986,7 @@ export function PepperClient() {
           ? { ...current, tasks: upsertItemList(current.tasks, chore) }
           : current,
       );
-      setMessage("Chore added. Pepper updated everyone’s plan.");
+      setMessage(chore.owner_member_id ? "Chore assigned. It’s on their list." : "Chore saved without an owner.");
       void refreshDayPlanAfterChange(token);
       return true;
     } catch (error) {
@@ -3559,6 +3565,7 @@ export function PepperClient() {
   const calendar = state.calendarStatus;
   const calendarConnected = Boolean(calendar?.connected);
   const actorIsAdult = ["adult_admin", "adult"].includes(state.member.role);
+  const student = ["teen", "child"].includes(state.member.role);
   const dinnerTonight = (state.meals || []).find((meal) => meal.meal_date === localDate());
   const primaryNavigation = [
     ["today", "Today", House],
@@ -3645,7 +3652,7 @@ export function PepperClient() {
               }}
             >
               <Icon size={16} strokeWidth={1.8} aria-hidden="true" />
-              <span>{label}</span>
+              <span>{student && key === "today" ? "My Day" : label}</span>
             </button>
           ))}
         </nav>
@@ -3657,6 +3664,7 @@ export function PepperClient() {
         ) : null}
 
         <SchoolPickups key={token} me={state.member.id} visible={view === "today"}
+          shownInDay={student ? shownPickups : undefined}
           call={body => call(body, token, AbortSignal.timeout(20000))}
           onChanged={async () => {
             if (activeSessionRef.current !== token) return;
@@ -3668,7 +3676,12 @@ export function PepperClient() {
 
         {view === "today" ? (
           <>
-            <section className={styles.hero}>
+            {student ? (
+              <MyDay key={state.member.id} member={state.member.id} version={lastSyncedAt}
+                showPickups={setShownPickups}
+                call={body => call(body, token, AbortSignal.timeout(15000))}
+                changed={() => { if (activeSessionRef.current === token) void load(token); }} />
+            ) : <section className={styles.hero}>
               <div className={styles.eyebrow}>{longDate()}</div>
               <h1>
                 {greeting()}, {displayName(state.member)}.
@@ -3684,7 +3697,20 @@ export function PepperClient() {
                       )}.`
                     : "Nothing urgent is asking for you right now."}
               </p>
-            </section>
+            </section>}
+
+            {actorIsAdult && <FamilyChores key={state.member.id} version={lastSyncedAt}
+              call={body => call(body, token, AbortSignal.timeout(15000))}
+              assign={id => setQuickChore(id || "")} />}
+            {actorIsAdult && quickChore !== null && <ChoreComposer members={state.members}
+              actor={state.member} initialOwnerMemberId={quickChore} busy={isActionPending("chore:create")}
+              onClose={() => setQuickChore(null)}
+              onCreate={async draft => {
+                if (await createChore(draft)) {
+                  setQuickChore(null);
+                  void load(token);
+                }
+              }} />}
 
             {openConsequences.length ? (
               <section className={styles.section}>
@@ -3720,7 +3746,7 @@ export function PepperClient() {
               </section>
             ) : null}
 
-            <DayPlanPanel
+            {!student && <DayPlanPanel
               plan={dayPlan}
               busy={dayPlanBusy}
               error={dayPlanError}
@@ -3734,7 +3760,7 @@ export function PepperClient() {
               taskActionPending={(item) =>
                 isActionPending(`day-plan:${item.record_id}`)
               }
-            />
+            />}
 
             <section className={styles.section}>
               <div className={styles.sectionHeading}>
@@ -3890,7 +3916,7 @@ export function PepperClient() {
 
             : null}
 
-            {!dayPlan ? (
+            {!student && !dayPlan ? (
               <>
                 <section className={styles.section}>
                   <div className={styles.sectionHeading}>
@@ -3941,7 +3967,7 @@ export function PepperClient() {
               onOpen={isPepperIOS ? openHealthBridge : () => setView("connections")}
             /> : null}
 
-            {!dayPlan ? <section className={styles.section}>
+            {!student && !dayPlan ? <section className={styles.section}>
               <div className={styles.sectionHeading}>
                 <div className={styles.sectionLabel}>Today&apos;s responsibilities</div>
                 <button
@@ -6810,7 +6836,7 @@ const ChoreRow = memo(function ChoreRow({
   const canChange =
     actorIsAdult ||
     task.owner_member_id === actor.id ||
-    task.creator_member_id === actor.id;
+    (task.classification !== "Chore" && task.creator_member_id === actor.id);
   const completed = task.status === "completed";
   const canceled = task.status === "canceled";
   const schedule = choreSchedule(task);
@@ -6876,6 +6902,7 @@ function ChoreComposer({
 }) {
   const actorIsAdult = ["adult_admin", "adult"].includes(actor.role);
   const [draft, setDraft] = useState<ChoreDraft>({
+    requestId: crypto.randomUUID(),
     title: "",
     ownerMemberId: actorIsAdult ? initialOwnerMemberId || "" : actor.id,
     dueDate: localDate(),
@@ -6892,7 +6919,7 @@ function ChoreComposer({
         onMouseDown={(event) => event.stopPropagation()}
         onSubmit={(event) => {
           event.preventDefault();
-          if (draft.title.trim()) void onCreate({ ...draft, title: draft.title.trim() });
+          if (!busy && draft.title.trim()) void onCreate({ ...draft, title: draft.title.trim() });
         }}
       >
         <button type="button" className={styles.sheetClose} onClick={onClose} aria-label="Close">
@@ -6900,6 +6927,7 @@ function ChoreComposer({
         </button>
         <div className={styles.eyebrow}>Family</div>
         <h2 id="add-chore-title">Add a chore</h2>
+        {actorIsAdult && <p>Choose a child and due date to count this chore toward a star.</p>}
 
         <label className={styles.choreField}>
           Chore
@@ -8372,7 +8400,9 @@ function ItemActionSheet({
   const actorIsAdult = ["adult_admin", "adult"].includes(state.member.role);
   const readOnlyCalendarEvent = Boolean(eventItem && (eventItem.read_only || eventItem.source === "google_read"));
   const canAssign = !readOnlyCalendarEvent && actorIsAdult && (Boolean(eventItem) || item.visibility === "household");
+  const assignedChore = !actorIsAdult && taskItem?.classification === "Chore" && item.visibility === "household";
   const canChangeStatus =
+    (!assignedChore || (taskItem?.owner_member_id === state.member.id && !item.deleted_at && item.status !== "canceled")) &&
     !readOnlyCalendarEvent &&
     (actorIsAdult ||
       Boolean(
@@ -8724,7 +8754,7 @@ function ItemActionSheet({
 
         {!editing && canChangeStatus ? (
           <div className={styles.sheetActions}>
-            {!item.deleted_at ? (
+            {!item.deleted_at && !assignedChore ? (
               <button type="button" disabled={busy} onClick={() => setEditing(true)}>
                 <Pencil size={17} /> {taskItem ? "Edit task" : eventEditorLabel}
               </button>
@@ -8754,7 +8784,7 @@ function ItemActionSheet({
           </p>
         ) : null}
 
-        {!editing && canChangeStatus && !item.deleted_at ? (
+        {!editing && canChangeStatus && !assignedChore && !item.deleted_at ? (
           confirmDelete ? (
             <div className={styles.deleteConfirmation} role="alert">
               <div>

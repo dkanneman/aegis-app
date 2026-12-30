@@ -184,7 +184,8 @@ function RideNotice({ ride, feed, me, run }: {ride: Ride; feed: Feed; me: string
   </article>;
 }
 
-export function SchoolPickups({ me, call, onChanged, visible }: {
+export function SchoolPickups({ me, call, onChanged, visible, shownInDay }: {
+  shownInDay?: string[];
   me: string; call: Call; onChanged: () => Promise<void>; visible: boolean;
 }) {
   const [feed, setFeed] = useState<Feed>();
@@ -246,7 +247,7 @@ export function SchoolPickups({ me, call, onChanged, visible }: {
       await reload();
     } finally { running.current = false; setBusy(false); }
   };
-  const rides = feed?.rides.filter(ride => !ride.seen_at) || [];
+  const rides = feed?.rides.filter(ride => !ride.seen_at && !shownInDay?.includes(ride.alert_id)) || [];
   if (!visible || (!error && !feed?.notices.length && !rides.length)) return null;
   return <fieldset disabled={busy} className={styles.panel} aria-label="School pickups" aria-busy={busy}>
     {error && <p role="alert">{error} <button type="button" onClick={() => {setError("");void reload();}}><RefreshCw size={16} /> Refresh</button></p>}
