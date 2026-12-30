@@ -9,7 +9,7 @@ import {
   rankDayPlanTasks,
   warningIsHidden,
 } from '../supabase/functions/pepper-family-api/day-planning.ts'
-import { scheduledPlanRefreshKey } from '../app/pepper/pepper-plan-refresh.ts'
+import { gmailRefreshKey, scheduledPlanRefreshKey } from '../app/pepper/pepper-plan-refresh.ts'
 
 const apiPath = new URL('../supabase/functions/pepper-family-api/index.ts', import.meta.url)
 const clientPath = new URL('../app/pepper/pepper-client.tsx', import.meta.url)
@@ -30,6 +30,20 @@ test('Today schedules exactly 6 AM, noon, and 4 PM in Los Angeles across dayligh
   assert.equal(key('2026-03-08T13:00:00Z'), '2026-03-08:0')
   assert.equal(key('2026-11-01T13:59:00Z'), null)
   assert.equal(key('2026-11-01T14:00:00Z'), '2026-11-01:0')
+})
+
+test('Gmail refreshes a pending grant immediately and catches up once per Pacific slot', () => {
+  const source = {email:'private@example.invalid',status:'stale',last_attempt_at:'2026-12-30T16:30:00Z'}
+  const key = (at, updates={}) => gmailRefreshKey(new Date(at),'America/Los_Angeles',{...source,...updates})
+  assert.equal(key('2026-12-30T19:59:00Z'),null)
+  assert.equal(key('2026-12-30T20:00:00Z'),'2026-12-30:1')
+  assert.equal(key('2026-12-30T20:00:00Z',{status:'syncing',last_attempt_at:'2026-12-30T19:59:30Z'}),null)
+  assert.equal(key('2026-12-30T20:10:00Z',{status:'error',last_attempt_at:'2026-12-30T20:01:00Z'}),null)
+  assert.equal(key('2026-12-31T00:01:00Z'),'2026-12-30:2')
+  assert.equal(key('2026-12-31T10:12:00Z'),null)
+  assert.equal(key('2026-12-31T10:12:00Z',{status:'pending'}),'first-sync')
+  for(const status of ['disconnected','reconnect_required','unknown'])assert.equal(key('2026-12-31T00:01:00Z',{status}),null)
+  assert.equal(key('2026-12-31T00:01:00Z',{email:''}),null)
 })
 
 test('idle refresh icon is still and timeout exposes a bounded retry without overlapping requests', async () => {

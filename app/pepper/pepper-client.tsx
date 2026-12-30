@@ -49,7 +49,7 @@ import {
   X,
 } from "lucide-react";
 import { minutesInTimeZone, pepperAtmosphereAt } from "./pepper-atmosphere";
-import { scheduledPlanRefreshKey } from "./pepper-plan-refresh";
+import { gmailRefreshKey, scheduledPlanRefreshKey } from "./pepper-plan-refresh";
 import {
   isMedicalAppointment,
   isMedicalCareTask,
@@ -1400,6 +1400,8 @@ export function PepperClient() {
   const dayPlanRequestInFlight = useRef<Promise<DailyPlan | null> | null>(null);
   const dayPlanRequestSession = useRef("");
   const lastScheduledPlanAttempt = useRef<string | null>(null);
+  const mailAttempt = useRef<{ session: string; key: string } | null>(null);
+  const mailRequest = useRef<{ session: string; request: Promise<Record<string, unknown>> } | null>(null);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [tell, setTell] = useState("");
   const [listening, setListening] = useState(false);
@@ -1515,6 +1517,25 @@ export function PepperClient() {
     } finally {
       setSyncing(false);
     }
+  }
+
+  function syncMail(session: string) {
+    if (mailRequest.current?.session === session) return mailRequest.current.request;
+    const request = (async () => {
+      setActionPending("connection:email", true);
+      try {
+        const response = await call({ action: "source_sync", capability: "gmail" }, session, AbortSignal.timeout(75000));
+        if (response.ok !== true) throw new Error("Gmail sync was not confirmed. Try again.");
+        return response;
+      } finally {
+        if (activeSessionRef.current === session) {
+          setActionPending("connection:email", false);
+          if (mailRequest.current?.session === session) mailRequest.current = null;
+        }
+      }
+    })();
+    mailRequest.current = { session, request };
+    return request;
   }
 
   async function refreshDayPlanFromServer(session = token, refreshSources = false) {
@@ -2528,7 +2549,7 @@ export function PepperClient() {
       }
       if (connection === "gmail_authorized" || connection === "calendar_read_authorized") {
         setView("connections");
-        setCalendarConfirmation(connection === "gmail_authorized" ? "Read-only email authorized. Select Sync now to retrieve private suggestions." : "Read-only calendar access authorized. Choose the calendars to include, then sync.");
+        setCalendarConfirmation(connection === "gmail_authorized" ? "Read-only email authorized. Check Your email for the first sync result." : "Read-only calendar access authorized. Choose the calendars to include, then sync.");
       } else if (connection?.startsWith("source_")) {
         setView("connections");
         setCalendarConfirmation("Read-only connection was not saved. Check your Pepper session, Google account and requested permissions, then reconnect.");
@@ -2653,11 +2674,50 @@ export function PepperClient() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
+  const mailSource = state?.integrations?.sources?.gmail;
+  useEffect(() => {
+    if (!token || !mailSource?.email || !["adult_admin", "adult", "teen"].includes(state?.member.role || "")) return;
+    const check = async () => {
+      if (document.visibilityState !== "visible" || activeSessionRef.current !== token) return;
+      const key = gmailRefreshKey(new Date(), TZ, mailSource);
+      if (!key || (mailAttempt.current?.session === token && mailAttempt.current.key === key)) return;
+      mailAttempt.current = { session: token, key };
+      try {
+        await syncMail(token);
+      } catch {
+        if (activeSessionRef.current === token) setMessage("Gmail hasn’t refreshed. Check Your email in Connections.");
+      }
+      if (activeSessionRef.current !== token) return;
+      await loadSection("connections", true, token);
+      if (activeSessionRef.current !== token) return;
+      await refreshDayPlanAfterChange(token);
+      window.dispatchEvent(new Event("pepper:pickup"));
+    };
+    const timer = window.setInterval(check, 60000);
+    const initial = window.setTimeout(check, 0);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, mailSource, state?.member.role]);
+
   useEffect(() => {
     if (!token) return;
-    const onHealthBridgeSync = () => {
-      setMessage("Apple Health is current in Pepper.");
-      void Promise.all([load(token), loadSection("connections", true, token)]);
+    const onHealthBridgeSync = async () => {
+      try {
+        const result = await call({ action: "integration_status" }, token, AbortSignal.timeout(15000));
+        if (activeSessionRef.current !== token) return;
+        if (!result.ok || !result.apple_health) throw new Error();
+        setState(current => current ? { ...current, integrations: result } : current);
+        setMessage(result.apple_health.connected && result.apple_health.latest?.metric_date === localDate()
+          ? "Today’s Apple Health summary reached Pepper."
+          : "Today’s activity hasn’t been verified. Check Apple Health and try Sync now.");
+      } catch {
+        if (activeSessionRef.current === token) setMessage("Couldn’t verify the Health upload. Reopen Connections to check.");
+      }
     };
     window.addEventListener("pepper:health-bridge-synced", onHealthBridgeSync);
     return () =>
@@ -2667,7 +2727,7 @@ export function PepperClient() {
 
   useEffect(() => {
     const section = sectionForView(view);
-    if (token && section) void loadSection(section);
+    if (token && section) void loadSection(section, section === "connections");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, view]);
 
@@ -3314,16 +3374,24 @@ export function PepperClient() {
   function openHealthBridge() {
     const bridge = nativeHealthBridgeMessageHandler();
     const memberID = state?.member.id;
-    if (!bridge || !memberID) {
-      setMessage("Apple Health connects only in Pepper's native iPhone app.");
+    if (!bridge) {
+      setMessage(isPepperIOS ? "The Health Bridge is unavailable. Close Pepper and reopen it from TestFlight." : "Open Pepper on your iPhone to connect Apple Health.");
       return;
     }
-    bridge.postMessage({
-      action: "open_health_bridge",
-      member_id: memberID,
-      member_name: displayName(state.member),
-    });
-    setMessage("Opening the private Health Bridge on this iPhone…");
+    if (!memberID || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(memberID)) {
+      setMessage("Please sign back into your Pepper profile to open Apple Health.");
+      return;
+    }
+    try {
+      bridge.postMessage({
+        action: "open_health_bridge",
+        member_id: memberID,
+        member_name: displayName(state.member),
+      });
+      setMessage("In Health Bridge, swipe up and tap Connect Apple Health or Sync now. If it didn’t open, close Pepper and reopen it from TestFlight.");
+    } catch {
+      setMessage("Health Bridge couldn’t open. Close Pepper and reopen it from TestFlight.");
+    }
   }
 
   function listen() {
@@ -3870,7 +3938,7 @@ export function PepperClient() {
 
             {actorIsAdult ? <HealthSummary
               health={state.integrations?.apple_health}
-              onOpen={() => setView("connections")}
+              onOpen={isPepperIOS ? openHealthBridge : () => setView("connections")}
             /> : null}
 
             {!dayPlan ? <section className={styles.section}>
@@ -4070,10 +4138,28 @@ export function PepperClient() {
         {view === "connections" ? (
           loadedSections.has("connections") ? (
             <>
+            {isPepperIOS && <button type="button" className={styles.healthSummary} onClick={openHealthBridge}>
+              <HeartPulse size={22} aria-hidden="true" />
+              <span><strong>Open Apple Health Bridge</strong>
+                <small>Swipe up on the sheet to connect or sync. {state.integrations?.apple_health?.last_synced_at
+                  ? `Last received ${connectionActivity(state.integrations.apple_health.last_synced_at)}`
+                  : "No upload verified yet."}</small>
+              </span>
+              <ChevronRight size={18} aria-hidden="true" />
+            </button>}
             <PickupSettings native={isPepperIOS} call={call} source={state.integrations?.sources?.gmail}
               reload={() => loadSection("connections", true)}
               canScan={["adult_admin", "adult"].includes(state.member.role) && Boolean(state.integrations?.sources?.gmail?.email)} />
-            {["adult_admin", "adult", "teen"].includes(state.member.role) ? <PrivateSources sources={state.integrations?.sources} call={call} ios={isPepperIOS} onChanged={async () => { await loadSection("connections", true); await refreshDayPlanAfterChange(token); window.dispatchEvent(new Event("pepper:pickup")); }} /> : null}
+            {["adult_admin", "adult", "teen"].includes(state.member.role) ? <PrivateSources key={state.member.id}
+              sources={state.integrations?.sources} ios={isPepperIOS} syncingMail={isActionPending("connection:email")}
+              call={body => body.action === "source_sync" && body.capability === "gmail" ? syncMail(token) : call(body)}
+              onChanged={async () => {
+                if (activeSessionRef.current !== token) return;
+                await loadSection("connections", true);
+                if (activeSessionRef.current !== token) return;
+                await refreshDayPlanAfterChange(token);
+                window.dispatchEvent(new Event("pepper:pickup"));
+              }} /> : null}
             <ConnectionsPage
               calendar={calendar}
               gmail={state.integrations?.gmail}
@@ -4830,7 +4916,7 @@ function MorningBriefPanel({
   const unassignedGroceries = mealGroceries.filter(
     (item) => !item.owner_member_id,
   );
-  const latestHealth = state.integrations?.apple_health?.latest;
+  const latestHealth = currentHealth(state.integrations?.apple_health);
   const nextEvent = activeEvents[0];
   const nextTask = focusTasks[0];
   const firstAttention = openConsequences[0];
@@ -5111,7 +5197,7 @@ function MorningBriefPanel({
                 </strong>
                 <small>
                   {latestHealth?.step_goal
-                    ? `${latestHealth.step_goal.toLocaleString()} step goal · ${latestHealth.active_minutes || 0} active minutes`
+                    ? `${latestHealth.step_goal.toLocaleString()} step goal${latestHealth.active_minutes != null ? ` · ${latestHealth.active_minutes} active minutes` : ""}`
                     : "Health context stays private to the person who can see it."}
                 </small>
               </span>
@@ -5214,7 +5300,7 @@ function EveningReflectionOutput({
   const openConsequences = visibleConsequences(state.consequences || []);
   const verifiedHandled =
     completedTasks.length + completedEvents.length || evening?.handled_today || 0;
-  const latestHealth = state.integrations?.apple_health?.latest;
+  const latestHealth = currentHealth(state.integrations?.apple_health);
   const usageToday = (state.captures || []).filter(
     (capture) =>
       localDateFor(
@@ -5601,6 +5687,10 @@ function EventRow({
   );
 }
 
+function currentHealth(health?: NonNullable<PepperState["integrations"]>["apple_health"]) {
+  return health?.latest?.metric_date === localDate() ? health.latest : null;
+}
+
 function HealthSummary({
   health,
   onOpen,
@@ -5608,7 +5698,7 @@ function HealthSummary({
   health?: NonNullable<PepperState["integrations"]>["apple_health"];
   onOpen: () => void;
 }) {
-  const latest = health?.latest;
+  const latest = currentHealth(health);
   return (
     <section className={styles.section}>
       <div className={styles.sectionHeading}>
@@ -5623,14 +5713,12 @@ function HealthSummary({
           <strong>
             {latest?.step_count != null
               ? `${latest.step_count.toLocaleString()} steps`
-              : "Apple Health is not reporting yet"}
+              : latest?.active_minutes != null ? `${latest.active_minutes} active minutes` : "No Apple Health summary for today"}
           </strong>
           <small>
-            {latest?.step_goal
-              ? `Goal ${latest.step_goal.toLocaleString()} · ${latest.active_minutes || 0} active minutes`
-              : health?.connected
-                ? `${latest?.active_minutes || 0} active minutes today`
-                : "Connect Apple Health from your iPhone."}
+            {latest
+              ? [latest.step_goal ? `Goal ${latest.step_goal.toLocaleString()}` : "", latest.step_count != null && latest.active_minutes != null ? `${latest.active_minutes} active minutes` : ""].filter(Boolean).join(" · ") || "Partial activity summary"
+              : health?.last_synced_at ? `Last received ${connectionActivity(health.last_synced_at)} · Tap to sync` : "Connect Apple Health from your iPhone."}
           </small>
         </span>
         <ChevronRight size={18} />
@@ -5679,15 +5767,15 @@ function ConnectionsPage({
     : gmailState === "syncing"
       ? "Syncing"
       : gmailState === "stale"
-        ? "Stale"
+        ? "Ready to refresh"
         : gmailState === "reconnect_required"
           ? "Reconnect required"
           : gmailState === "error"
             ? "Sync error"
-            : gmail?.configured && canConnectEmail
+            : gmailState === "pending" ? "First sync pending" : gmail?.configured && canConnectEmail
               ? "Ready to connect"
               : canConnectEmail
-                ? "Setup pending"
+                ? "Check email access"
                 : "Not available";
   const calendarOwner = displayName(
     members.find(
@@ -5759,9 +5847,9 @@ function ConnectionsPage({
       title: "Google email",
       identifier: gmail?.metadata?.email || "Gmail or Google Workspace",
       summary: gmailHealthy
-        ? `Pepper processes Gmail in the background and stores verified results in One Brain. Latest scan: ${gmail?.last_scan_relevant_count || 0} relevant, ${gmail?.last_scan_records_created || 0} created, ${gmail?.last_scan_needs_review || 0} for review.`
+        ? "Your latest email suggestions are private. School checks have a separate status."
         : gmailState === "syncing"
-          ? "Pepper is establishing the Gmail watch and processing mailbox history."
+          ? "Pepper is checking recent messages for suggestions."
           : gmailNeedsAttention
             ? gmail?.last_error || "Gmail has stopped synchronizing and needs attention."
         : canConnectEmail
@@ -5781,33 +5869,27 @@ function ConnectionsPage({
       lastActivity: connectionActivity(gmail?.last_successful_scan_at),
       reads: [
         "Google account identity for the connected member",
-        "Full content only for messages that may contain appointments, deadlines, requests, bills, or logistics",
-        "Supported calendar and text-based PDF attachment evidence",
+        "Up to 30 recent messages from the last seven days and separate school searches when requested or enabled",
       ],
       automatic: [
-        "Preserve an immutable private source before processing",
-        "Create verified canonical appointments and tasks; send ambiguity to Needs Review",
-        "Feed the daily plan from canonical records without waiting for Plan my day",
+        "Suggest follow-ups privately in Today. School pickup changes require review.",
       ],
       approval: [
-        "Sending email or sharing private content",
-        "Unrecognized, ambiguous, or conflicting details",
+        "Review suggested actions and confirm any family pickup change. Read-only access cannot send mail.",
       ],
       sharing:
         "Private by default. Only permission-safe family actions may leave the member's private context.",
       feeds: ["Today", "Morning brief", "Needs Review"],
-      action: gmailHealthy || gmailState === "syncing"
-        ? undefined
-        : gmail?.configured && canConnectEmail
-          ? "Connect"
-          : canConnectEmail
-            ? "Setup pending"
-            : undefined,
+      action: canConnectEmail ? "Your email" : undefined,
       actionDisabled:
-        !gmail?.configured || !canConnectEmail || isPending("connection:email"),
+        !canConnectEmail || isPending("connection:email"),
       actionBusy: isPending("connection:email"),
-      actionIcon: <Plus size={15} />,
-      onAction: onEmail,
+      actionIcon: <Mail size={15} />,
+      onAction: () => requestAnimationFrame(() => {
+        const panel = document.getElementById("source-gmail");
+        if (panel) { panel.focus(); panel.scrollIntoView({ block: "center" }); }
+        else onEmail();
+      }),
     },
     {
       id: "school",
@@ -5859,10 +5941,10 @@ function ConnectionsPage({
           ? "Pepper iPhone app required"
           : "Pepper iPhone app required",
       summary: health?.connected
-        ? "Approved daily steps, goals, and active minutes are reaching Pepper."
+        ? currentHealth(health) ? "Today’s private summary was received." : "Sync on your iPhone for today’s summary."
         : nativeHealthAvailable
           ? health?.status === "pending"
-            ? "No activity has reached Pepper yet. Try again and approve Steps and Exercise in Health."
+            ? "Open Health Bridge, swipe up, then tap Connect Apple Health or Sync now."
             : "Read your approved daily steps and exercise minutes directly from Apple Health."
           : "Open Pepper's native iPhone app to connect Apple Health privately.",
       state: health?.connected
@@ -5900,13 +5982,7 @@ function ConnectionsPage({
       sharing:
         "Private to this member. Health details do not appear on other family pages.",
       feeds: ["Private Home health"],
-      action: health?.connected
-        ? "Refresh"
-        : nativeHealthAvailable
-          ? health?.status === "pending"
-            ? "Try again"
-            : "Connect"
-          : "Open on iPhone",
+      action: nativeHealthAvailable ? "Open Health Bridge" : "Open on iPhone",
       actionIcon: health?.connected ? <RefreshCw size={15} /> : <Plus size={15} />,
       actionDisabled: isPending("connection:health"),
       actionBusy: isPending("connection:health"),
@@ -5952,7 +6028,7 @@ function ConnectionsPage({
       </section>
 
       {groups.map((group) => {
-        const groupProviders = providers.filter((provider) => provider.group === group && provider.id !== "gmail");
+        const groupProviders = providers.filter((provider) => provider.group === group && (provider.id !== "gmail" || canConnectEmail));
         return (
           <section className={styles.connectionGroup} key={group}>
             <header className={styles.connectionGroupHeader}>

@@ -48,7 +48,11 @@ async function access(sql:Sql,connection:Connection,config:Config) {
   if (!secrets[0]) throw error('Reconnect this read-only Google account.',401)
   const token=await google('https://oauth2.googleapis.com/token',undefined,new URLSearchParams({grant_type:'refresh_token',refresh_token:String(secrets[0].decrypted_secret),client_id:config.clientId,client_secret:config.clientSecret}))
   if (!token.access_token) throw error('Reconnect this read-only Google account.',401)
-  assertReadScopes(connection.capability,token.scope || connection.scopes)
+  try { assertReadScopes(connection.capability,token.scope || connection.scopes) }
+  catch (cause) {
+    if(connection.capability==='gmail')throw error('Reconnect Gmail with only the requested read-only permissions.',401)
+    throw cause
+  }
   const identity=await google('https://openidconnect.googleapis.com/v1/userinfo',token.access_token)
   if (identity.sub!==connection.subject || identity.email_verified!==true || String(identity.email).toLowerCase()!==connection.email.toLowerCase()) throw error('Google account identity changed. Reconnect this source.',401)
   return String(token.access_token)
@@ -152,7 +156,7 @@ async function readMail(id:string, token:string):Promise<SchoolMail> {
 // A dedicated read-only search keeps school notices independent of the latest
 // 30-message suggestions. Advance the checkpoint only after a complete scan.
 export async function scanSchoolMail(sql:Sql, config:Config, memberId?:string) {
-  const [c]=await sql<(Connection & {school_checked_at:string|null})[]>`with candidate as (select c.id from private.planning_source_connections c
+  const [c]=await sql<(Connection & {school_checked_at:string|null;attempt:string})[]>`with candidate as (select c.id from private.planning_source_connections c
     join public.household_members m on m.id=c.member_id and m.household_id=c.household_id
     where c.capability='gmail' and c.status in ('connected','error','pending') and m.active and m.removed_at is null
     and m.role in ('adult','adult_admin') and (m.id=${memberId||null}::uuid or
@@ -162,8 +166,34 @@ export async function scanSchoolMail(sql:Sql, config:Config, memberId?:string) {
       and p.first_day<=current_date+90 and p.last_day>=current_date-7)
     order by school_attempted_at nulls first limit 1 for update of c skip locked)
     update private.planning_source_connections c set school_attempted_at=now()
-    from candidate where c.id=candidate.id returning c.*`
-  if (!c) return {checked:false}
+    from candidate where c.id=candidate.id returning c.*,c.school_attempted_at::text as attempt`
+  if (!c) {
+    if(memberId && (await sql`select 1 from private.planning_source_connections where member_id=${memberId}::uuid and capability='gmail' and status='reconnect_required'`).length)
+      throw error('Reconnect Gmail under Your email before checking school messages.',401)
+    return {checked:false}
+  }
+  try {
+    return await completeSchoolScan(sql,config,c,Boolean(memberId))
+  } catch (cause) {
+    const status=Number((cause as {status?:number})?.status)
+    // Never log provider bodies, message details, tokens or account identifiers.
+    const category=status===401?'access':status===502?'provider':status===503?'incomplete':
+      status===409?'changed':cause instanceof Error && cause.name==='TimeoutError'?'timeout':'internal'
+    console.warn('school_scan_failed',category)
+    if(status===401) {
+      // A late failure must not overwrite a new grant, successful sync or later attempt.
+      await sql`update private.planning_source_connections set status='reconnect_required',
+        last_error='Reconnect Gmail under Your email to resume private email and school checks.'
+        where id=${c.id} and member_id=${c.member_id} and household_id=${c.household_id}
+        and generation=${c.generation} and school_attempted_at=${c.attempt}::text::timestamptz
+        and status in ('connected','error','pending') and (last_attempt_at is null or last_attempt_at<school_attempted_at)
+        and (last_success_at is null or last_success_at<school_attempted_at)`
+    }
+    throw cause
+  }
+}
+
+async function completeSchoolScan(sql:Sql,config:Config,c:Connection & {school_checked_at:string|null;attempt:string},manual:boolean) {
   const started=new Date()
   const students=await schoolStudents(sql,c.household_id)
   if(!students.length)return {checked:false}
@@ -180,7 +210,8 @@ export async function scanSchoolMail(sql:Sql, config:Config, memberId?:string) {
   await sql.begin(async tx=>{
     const current=await tx`update private.planning_source_connections set school_checked_at=greatest(school_checked_at,now())
       where id=${c.id} and generation=${c.generation} and member_id=${c.member_id} and household_id=${c.household_id}
-      and (${Boolean(memberId)} or school_auto_check) and status<>'disconnected' returning id`
+      and (${manual} or school_auto_check) and status not in ('disconnected','reconnect_required')
+      and school_attempted_at=${c.attempt}::text::timestamptz returning id`
     if(!current.length)throw error('The email connection changed. Check again.',409)
     await saveSchoolNotices(tx,c,students,mails)
   })

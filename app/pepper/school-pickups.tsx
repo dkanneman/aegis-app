@@ -45,17 +45,22 @@ export function PickupSettings({ native, canScan, call, source, reload }: {
     return () => window.removeEventListener("pepper:pickup-registration",result);
   }, []);
   if (!native && !canScan) return null;
+  const reconnect = source?.status === "reconnect_required";
+  const unverified = Boolean(source?.school_attempted_at && (!source.school_checked_at ||
+    Date.parse(source.school_attempted_at) > Date.parse(source.school_checked_at)));
   return <section className={styles.panel}>
     <h2>School pickups</h2>
     {canScan && <p>Only you see school emails. Review changes in Today before sharing a pickup.
-      <br />Last school check · {source?.school_checked_at ? when(source.school_checked_at) : "Not yet verified"}
+      <br />Last successful school check · {source?.school_checked_at ? when(source.school_checked_at) : "Not yet verified"}
     </p>}
+    {canScan && reconnect && <p role="alert">School checks paused. <a href="#source-gmail">Reconnect under Your email</a> to resume.</p>}
+    {canScan && !busy && !reconnect && unverified && <p role="alert">The latest school check hasn’t finished successfully. Check Gmail directly or retry.</p>}
     <div>
       {native && <button type="button" onClick={() => {
         if (bridge()) bridge()?.postMessage("enable");
         else setMessage("This version supports in-app pickup updates only.");
       }}><Bell size={16} /> Enable iPhone alerts</button>}
-      {canScan && <button type="button" disabled={busy} onClick={async () => {
+      {canScan && !reconnect && <button type="button" disabled={busy} onClick={async () => {
         setBusy(true);
         try {
           const result = await call({ action:"school_scan" });
@@ -64,6 +69,7 @@ export function PickupSettings({ native, canScan, call, source, reload }: {
           await reload();
         } catch (cause) {
           setMessage(cause instanceof Error ? cause.message : "Search failed. Check school email directly.");
+          await reload();
         } finally { setBusy(false); }
       }}><RefreshCw size={16} /> {busy ? "Checking…" : "Check school email"}</button>}
       {canScan && (source?.school_checks_available || source?.school_auto_check) && <button type="button" disabled={busy} aria-pressed={Boolean(source?.school_auto_check)} onClick={async () => {

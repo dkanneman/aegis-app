@@ -28,9 +28,11 @@ const usDate=[date[1],date[0],date[2]].join('/')
 const mail={id:messageId,threadId:messageId,internalDate:String(Date.now()),payload:{mimeType:'text/plain',
   headers:[{name:'Subject',value:'Harbor Elementary · minimum day private memo'},{name:'From',value:'School office'}],
   body:{data:Buffer.from('Students will be dismissed at noon on '+usDate+' instead of 3 PM.').toString('base64url')}}}
+let refreshFailure
 globalThis.fetch=async (input,init)=>{
   const {hostname,pathname}=new URL(input)
   if(hostname==='127.0.0.1' && pathname.endsWith('/pepper-integrations'))return integration(new Request(input,init))
+  if(hostname==='oauth2.googleapis.com' && refreshFailure)return refreshFailure()
   if(hostname==='oauth2.googleapis.com')return Response.json({access_token:'fixture',scope:'openid email https://www.googleapis.com/auth/gmail.readonly'})
   if(hostname==='openidconnect.googleapis.com')return Response.json({sub:messageId,email:'test@example.invalid',email_verified:true})
   if(hostname==='gmail.googleapis.com'){
@@ -190,7 +192,7 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     const [check]=await sql`select ticket_hash is null as consumed from private.pickup_worker_tick`
     assert.equal(check.consumed,true)
   })
-  await t.test('worker needs authorization and opt-in, then scans one account with a cooldown',async()=>{
+  await t.test('worker needs authorization and opt-in, then scans one account with a cooldown',async t=>{
     const tick=async (key,expected=200)=>{
       const r=await integration(new Request('http://127.0.0.1:54321',{method:'POST',headers:{'x-pepper-pickup-worker':key}}))
       assert.equal(r.status,expected)
@@ -213,6 +215,43 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     await sql`update private.planning_source_connections set school_attempted_at=null where id=${connection.id}`
     assert.equal((await tick(worker)).scan.checked,true)
     assert.equal((await tick(worker)).scan.checked,false)
+    await t.test('scheduled Gmail failures retain evidence, pause on lost access and recover after reconnect',async()=>{
+      const report=async()=> (await call(mom,'status',{},200,integration)).sources.gmail
+      const due=()=>sql`update private.planning_source_connections set school_attempted_at=null where id=${connection.id}`
+      const previous=await report()
+      const denied=()=>Response.json({error:'invalid_grant',error_description:'private provider message'},{status:400})
+      try {
+        refreshFailure=()=>Response.json({error:'unavailable'},{status:503})
+        await due()
+        await tick(worker,503)
+        assert.equal((await report()).status,'connected')
+        assert.equal((await report()).school_checked_at,previous.school_checked_at)
+        refreshFailure=async()=>{
+          await sql`update private.planning_source_connections set generation=generation+1 where id=${connection.id}`
+          return denied()
+        }
+        await due()
+        await tick(worker,503)
+        assert.equal((await report()).status,'connected','older failure cannot disable a new grant')
+        refreshFailure=denied
+        await due()
+        const failed=await tick(worker,503)
+        assert.doesNotMatch(JSON.stringify(failed),/private provider|example.invalid|invalid_grant/)
+        const current=await report()
+        assert.equal(current.status,'reconnect_required')
+        assert.equal(current.school_auto_check,true)
+        assert.equal(current.school_checked_at,previous.school_checked_at)
+        assert.equal(current.last_success_at,previous.last_success_at)
+        assert.match(current.last_error,/Reconnect/)
+        await due()
+        assert.equal((await tick(worker)).scan.checked,false)
+        assert.match((await call(mom,'school_scan',{},401,integration)).error,/Reconnect/)
+      } finally {refreshFailure=undefined}
+      await sql`update private.planning_source_connections set generation=generation+1,status='pending',last_error=null where id=${connection.id}`
+      assert.equal((await tick(worker)).scan.checked,true)
+      await call(mom,'source_sync',{capability:'gmail'})
+      assert.equal((await report()).status,'connected')
+    })
     await sql`select cron.unschedule('pepper-school-pickup')`
     assert.equal(await available(),false)
     await call(mom,'school_auto_check',{enabled:false})
