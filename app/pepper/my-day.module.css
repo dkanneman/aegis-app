@@ -97,3 +97,26 @@
   .parent .bar {justify-content:space-around}
   .day .task,.day summary {gap:9px;padding:12px}
 }
+
+.day,.parent {--tint:#e1e6ff;--wash:#eeeafa}
+.day[data-color=sea],.parent[data-color=sea] {--tint:#d3f3e6;--wash:#e8f4fb}
+.day[data-color=lavender],.parent[data-color=lavender] {--tint:#e9dcfc;--wash:#f5f1ff}
+.day[data-color=coral],.parent[data-color=coral] {--tint:#ffe0d8;--wash:#fff4ed}
+.day .feature,.parent .glance {background:linear-gradient(115deg,var(--tint),var(--wash))}
+.parent .glance {margin:-10px -12px 10px;padding:15px;border-radius:18px 18px 0 0}
+.glance h2 {font:500 1.55rem/1.15 var(--font-display);letter-spacing:-.02em;margin:0 0 4px}
+.glance .progress,.glance nav {display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.glance .progress button:not(.primary),.glance nav button:not(.primary) {padding:6px 10px;border-radius:12px;background:#ffffffc9;font-size:.84rem;line-height:1.32;display:inline-block}
+.glance nav button:not(.primary) {color:#803c38;background:#ffede7}
+.day .refresh {color:#445699;font-weight:650;font-size:.9rem;padding-inline:10px}
+.day .countdown {display:inline-block;background:#fff9;border-radius:10px;padding:4px 9px;font-size:.88rem;margin-top:8px;color:#265e54}
+.day .taskActions {margin:-6px 10px 9px 42px}
+.day .history,.parent .history {width:100%;font-size:.9rem}
+.day .history summary,.parent .history summary {cursor:pointer;color:#415189;font-weight:650;min-height:44px;display:flex;align-items:center;padding:0}
+.history summary::after {content:"＋";margin-left:6px}
+.history[open] summary::after {content:"−"}
+.day .reward[data-earned=true] {background:linear-gradient(115deg,#fff3ce,#fffbf1)}
+@media (prefers-reduced-motion:no-preference){
+  .reward[data-earned=true] .gold {animation:starPop .5s ease-out}
+  @keyframes starPop {0% {transform:scale(.6) rotate(-15deg)} 55% {transform:scale(1.18) rotate(6deg)} 100% {transform:none}}
+}

@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Car, Check, ChevronDown, ChevronRight, Plus, Star } from "lucide-react";
 import { dateAt, dayView, packList, type Activity, type Reward, type StudentDay } from "./my-day-model";
+import {AskParent,Requests,useFamilyDay} from "./family-day";
+import {timeUntil} from "./family-day-model";
 import s from "./my-day.module.css";
 
 type Body = Record<string, unknown>;
@@ -15,14 +17,20 @@ function Stars({reward}: {reward: Reward}) {
     <div aria-hidden="true">{[1,2,3,4,5].map(n =>
       <Star key={n} size={22} className={n<=reward.stars.length?s.gold:s.pale} />)}</div>
     <strong>{ready ? `$${ready*5} ready for parent review` : `${reward.stars.length} of 5 stars`}</strong>
+    {!ready && reward.stars.length>0 && <small>{5-reward.stars.length} more for a $5 family credit</small>}
     {balance>0 && <strong>{`$${balance} family credit`}</strong>}
     {reward.settled>0 && <small>{`$${reward.settled*5} settled so far`}</small>}
+    {!!reward.history?.length && <details className={s.history}><summary>Recent credits</summary>
+      {reward.history.map(c=><small key={c.id}>$5 · Confirmed {dateAt(c.confirmed,"America/Los_Angeles")} · {c.settled?"Settled "+dateAt(c.settled,"America/Los_Angeles"):"Awaiting settlement"}</small>)}
+    </details>}
   </div>;
 }
 
 type Review = { child: string; name: string; key: string; operation: "confirm"|"settle" };
 
-export function FamilyChores({call, assign, version}: {call: Call; assign: (id?:string)=>void; version: Date|null}) {
+export function FamilyChores({call, assign, version,members,openEvent,changed,children}: {
+  members:{id?:string;display_name:string}[];openEvent:(id:string)=>void;changed:()=>void;children:React.ReactNode;call: Call; assign: (id?:string)=>void; version: Date|null}) {
+  const feed=useFamilyDay(call,version,true);
   const [list,setList]=useState<RewardRow[]>();
   const [open,setOpen]=useState(false);
   const [error,setError]=useState("");
@@ -53,13 +61,22 @@ export function FamilyChores({call, assign, version}: {call: Call; assign: (id?:
     }
   },[]);
   useEffect(()=>{
-    if(!open) return;
     const timer=setTimeout(()=>void reload(),0);
     function resume(){if(!document.hidden) void reload();}
     document.addEventListener("visibilitychange",resume);
-    return ()=>{ clearTimeout(timer); document.removeEventListener("visibilitychange",resume); };
+    const every=setInterval(resume,60000);
+    return ()=>{ clearInterval(every);clearTimeout(timer); document.removeEventListener("visibilitychange",resume); };
   },[open,version,reload]);
-  return <section aria-label="Family chores and rewards" className={s.parent}>
+  return <section aria-label="Family chores and rewards" className={s.parent} data-color={feed.data?.prefs.color}>
+    <div className={s.glance}><h2>Family at a glance</h2>
+      {version && <small>Last Pepper update · {version.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}</small>}
+      {children}
+      <Requests feed={feed} members={members} onOpen={openEvent} changed={changed}/>
+      {!open && (error?<button type="button" onClick={()=>void reload()}>Retry chore progress</button>:
+        <div className={s.progress}>{list?.map(r=><button type="button" key={r.id} onClick={()=>setOpen(true)}>
+          <b>{r.name}</b> · {r.total? r.done+"/"+r.total+" chores":"No star chores"}
+          {r.stars.length>=5?" · Review ★":r.unpaid.length?" · $"+r.unpaid.length*5+" credit":r.earned_today?" · ★":""}</button>)}</div>)}
+    </div>
     <div className={s.bar}>
       <button type="button" className={s.link} aria-expanded={open} onClick={()=>setOpen(!open)}>
         <Star className={s.gold} size={19} />Chore rewards <ChevronDown size={16} /></button>
@@ -119,8 +136,8 @@ function Packing({activity,member}: {activity:Activity;member:string}) {
   </>;
 }
 
-function Details({activity:e,member,save,disabled,past=false}: {
-  activity:Activity;member:string;save:(body:Body)=>Promise<void>;disabled:boolean;past?:boolean;
+function Details({activity:e,member,save,disabled,feed,past=false}: {
+  feed:ReturnType<typeof useFamilyDay>;activity:Activity;member:string;save:(body:Body)=>Promise<void>;disabled:boolean;past?:boolean;
 }) {
   const confirmed=e.transport_status==="confirmed" && e.driver;
   const ride=e.transport_status || e.driver || ["school_pickup","school_dropoff","transport"].includes(e.kind);
@@ -139,14 +156,16 @@ function Details({activity:e,member,save,disabled,past=false}: {
       <button type="button" className={s.primary} disabled={disabled} onClick={()=>void save({action:"pickup_seen",alert_id:e.alert_id})}>Got it · I’ve seen my pickup</button>}
     {!past && e.ride_request==="ask" && <button type="button" className={s.primary} disabled={disabled}
       onClick={()=>void save({action:"pickup_request",id:e.id,revision:e.revision})}>Ask a parent for a ride</button>}
+    {!past && e.shared && e.revision!=null && <AskParent feed={feed} id={e.id} version={String(e.revision)} event/>}
     <Packing key={e.id+":"+e.revision} activity={e} member={member}/>
   </>;
 }
 
-export function MyDay({member,call,version,changed,showPickups}: {
-  member:string;call:Call;version:Date|null;changed:()=>void;
+export function MyDay({member,call,version,changed,showPickups,name}: {
+  name:string;member:string;call:Call;version:Date|null;changed:()=>void;
   showPickups:(ids:string[])=>void;
 }) {
+  const feed=useFamilyDay(call,version,true);
   const [day,setDay]=useState<StudentDay>();
   const [tomorrow,setTomorrow]=useState(false);
   const [now,setNow]=useState(Date.now);
@@ -188,11 +207,13 @@ export function MyDay({member,call,version,changed,showPickups}: {
   useEffect(()=>{
     mounted.current=true;
     function resume(){ if(!document.hidden) void reload(); }
+    const every=setInterval(resume,60000);
     const tick=setInterval(()=>{if(!document.hidden)setNow(Date.now());},30000);
     document.addEventListener("visibilitychange",resume);
     window.addEventListener("pageshow",resume);
     return ()=>{
       mounted.current=false;
+      clearInterval(every);
       clearInterval(tick);
       document.removeEventListener("visibilitychange",resume);
       window.removeEventListener("pageshow",resume);
@@ -222,7 +243,7 @@ export function MyDay({member,call,version,changed,showPickups}: {
   const done=tasks.filter(t=>t.status==="completed").length;
   const clock=(date:string)=>new Date(date).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",timeZone:day.zone});
   const time=(e:Activity)=>clock(e.starts_at)+(e.ends_at?" – "+clock(e.ends_at):"");
-  const details={member,save:reload,disabled};
+  const details={member,save:reload,disabled,feed};
   const list=(name:string,items:Activity[],past=false)=>!!items.length && <section className={s.group}>
     <h2>{name}</h2>
     <div className={s.list}>{items.map(e=><details key={e.id+":"+e.revision}>
@@ -232,12 +253,20 @@ export function MyDay({member,call,version,changed,showPickups}: {
       <div className={s.details}><b>{time(e)}</b><Details {...details} activity={e} past={past}/></div>
     </details>)}</div>
   </section>;
-  const peek=!tomorrow && dayView(day,true,now).next;
+  const ahead=dayView(day,true,now);
+  const peek=!tomorrow && ahead.next;
+  const evening=Number(new Intl.DateTimeFormat("en-US",{hour:"numeric",hourCycle:"h23",timeZone:day.zone}).format(now))>=17;
+  const tomorrowLink=!tomorrow && (peek || ahead.tasks.length>0) ? <button type="button" className={s.peek} onClick={()=>{setTomorrow(true);window.scrollTo(0,0);}}>
+    <span><small>Tomorrow · {ahead.tasks.length} {ahead.tasks.length===1?"task":"tasks"}</small>
+      {peek?clock(peek.starts_at)+" · "+peek.title:"See tomorrow’s list"}</span><ChevronRight size={18}/></button>:null;
   const reward=day.rewards;
-  return <section className={s.day} aria-label="My Day" aria-busy={busy}>
+  return <section className={s.day} aria-label="My Day" aria-busy={busy} data-color={feed.data?.prefs.color}>
+    <div className={s.bar}><strong>{name}’s day</strong><button className={s.refresh} type="button" disabled={busy}
+      onClick={()=>{void reload();void feed.run();}}>Refresh</button></div>
     <div className={s.switcher}>{["Today","Tomorrow"].map((name,i)=>
       <button type="button" key={name} aria-pressed={tomorrow===!!i} onClick={()=>setTomorrow(!!i)}>{name}</button>)}</div>
-    {failure}
+    {failure}{feed.failure}
+    {feed.data?.requests.some(r=>r.decision==="reassigned") && <small>A parent approved a chore swap in the last two days.</small>}
     <section className={s.feature} key={next?.id||label}>
       <svg className={s.scene} viewBox="0 0 155 104" aria-hidden="true"><circle cx="115" cy="33" r="18" fill="#f39b87"/><path fill="#bdc4f7" d="M5 87Q43 76 77 59T155 47V99H5Z"/><path fill="#a6d6c9" d="M0 98Q45 74 86 75T155 57V104H0Z"/><path fill="#68a899" d="M64 104Q86 80 155 78V104Z"/><path d="M81 95l9-51 8 51m19 0 7-32 7 32" fill="#518d84"/><path d="M47 31q5-3 8 2 2-5 7-4m-36 9q3-2 6 1 0-3 4-3" strokeWidth="1.6" stroke="#6371ad" fill="none" strokeLinecap="round"/></svg>
       <div className={s.eyebrow}>{label}</div>
@@ -245,9 +274,11 @@ export function MyDay({member,call,version,changed,showPickups}: {
       {next ? <>
         <p className={s.where}>{next.status==="tentative"?"Tentative · ":!tomorrow && Date.parse(next.starts_at)<=now?"Now · ":tomorrow?"First up · ":"Up next · "}
           <b>{time(next)}</b>{next.location && " · "+next.location}</p>
+        {!tomorrow && <strong className={s.countdown}>{timeUntil(next.starts_at,now)}</strong>}
         <Details {...details} activity={next}/>
       </> : <p className={s.where}>No {tomorrow?"":"more "}timed activities assigned to you in Pepper.</p>}
     </section>
+    {evening && tomorrowLink}
     <div className={s.columns}>
       <div>
         <section className={s.group}>
@@ -255,18 +286,20 @@ export function MyDay({member,call,version,changed,showPickups}: {
           <div className={s.list}>
             {tasks.map(t=>{
               const complete=t.status==="completed";
-              return <button type="button" className={s.task} key={t.id} role="checkbox" aria-checked={complete}
+              return <div key={t.id}><button type="button" className={s.task} role="checkbox" aria-checked={complete}
                 disabled={disabled || !!t.pause || (tomorrow && t.chore)} onClick={()=>void reload({action:"item_update",id:t.id,item_type:"task",
                   expected_updated_at:t.updated_at,operation:complete?"reopen":"complete"})}>
                 <i><Check size={17}/></i>
                 <span><b>{t.title}</b><small>{reward.today_ids.includes(t.id)?"★ Star chore":t.chore?"Chore":"Task"} · {complete?"Done · Tap to undo":
                   t.pause? t.pause+" · Ask a parent":!t.due_date?"No due date":t.due_date<day.today?"Overdue":tomorrow?(t.chore?"Check off tomorrow":"Due tomorrow"):"Due today"}</small></span>
-              </button>;
+              </button>
+              {!complete && t.shared && <div className={s.taskActions}><AskParent feed={feed} id={t.id} version={t.updated_at} chore={t.chore}/></div>}
+              </div>;
             })}
             {!tasks.length && <p className={s.empty}>No tasks assigned for {tomorrow?"tomorrow":"today"}.</p>}
           </div>
         </section>
-        {!tomorrow && <section className={s.reward}>
+        {!tomorrow && <section className={s.reward} data-earned={reward.earned_today}>
           <div className={s.bar}><h2>My stars</h2><strong>{reward.earned_today?"Star earned!":reward.total?`${reward.done}/${reward.total} chores`:"No star chores due"}</strong></div>
           <Stars reward={reward}/>
           <p>Finish all of today’s ★ chores for one star. Five stars earn a $5 family credit after a parent confirms.</p>
@@ -275,8 +308,7 @@ export function MyDay({member,call,version,changed,showPickups}: {
       <div>
         {list(tomorrow?"Later tomorrow":"Later today",later)}
         {list("Earlier today",earlier,true)}
-        {peek && <button type="button" className={s.peek} onClick={()=>{setTomorrow(true);window.scrollTo(0,0);}}>
-          <span><small>Tomorrow · {clock(peek.starts_at)}</small>{peek.title}</span><ChevronRight size={18}/></button>}
+        {!evening && tomorrowLink}
       </div>
     </div>
   </section>;

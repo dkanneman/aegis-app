@@ -1,14 +1,17 @@
 export type Reward = {
   id: string; stars: string[]; today_ids: string[]; earned_today: boolean; done: number; total: number;
+  history?: {id:string;confirmed:string;settled:string|null}[];
   unpaid: {id: string; confirmed: string}[]; settled: number;
 };
 export type Activity = {
+  shared?:boolean;
   id: string; title: string; starts_at: string; ends_at?: string | null; location?: string | null;
   status: "tentative" | "confirmed" | "routine"; kind: string; revision?: number;
   preparation_instructions?: string | null; transport_status?: string | null; driver?: string | null;
   alert_id?: string | null; seen_at?: string | null; ride_request?: "ask" | "requested" | null;
 };
 export type ToDo = {
+  shared?:boolean;
   id: string; title: string; due_date: string | null; status: string; updated_at: string; chore: boolean; pause?: string | null;
 };
 export type StudentDay = {

@@ -15,7 +15,7 @@ export async function studentDay(sql: Sql, member: Member, today: string, zone: 
   requireStudent(member)
   return await sql.begin('isolation level repeatable read read only', async tx => {
     const events = await tx`
-      select e.id,e.title,e.kind,e.starts_at,e.ends_at,e.location,e.status,e.revision::int,
+      select e.id,e.title,e.kind,e.starts_at,e.ends_at,e.location,e.status,e.revision::int,e.visibility='household' as shared,
         e.preparation_instructions,e.transport_status,coalesce(d.display_name,td.display_name) driver,
         a.id as alert_id,a.seen_at,
         case when e.kind='school_pickup' and e.visibility='household' and e.status='confirmed'
@@ -64,7 +64,7 @@ export async function studentDay(sql: Sql, member: Member, today: string, zone: 
           )))`
     const rewards=await rewardSummary(tx,member.household_id,member.id,today)
     const tasks = await tx`
-      select id,title,status,updated_at::text as updated_at,
+      select id,title,status,visibility='household' as shared,updated_at::text as updated_at,
         (due_at at time zone ${zone})::date::text as due_date,
         case when status<>'completed' then case
           when blocked or nullif(btrim(waiting_on),'') is not null then 'Waiting for help'

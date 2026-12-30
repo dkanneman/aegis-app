@@ -1,0 +1,39 @@
+.controls,.request {
+  padding:14px 16px;
+  border-radius:18px;
+  background:#f4f3ff;
+  border:1px solid #dedff6;
+  color:#293758;
+  margin:12px 0;
+  font-size:.95rem;
+  line-height:1.45;
+  overflow-wrap:anywhere;
+}
+.controls summary {cursor:pointer;padding-block:10px;font-weight:650;min-height:44px}
+.controls fieldset {border:none;padding:10px 0 0;margin:0;min-width:0}
+.controls legend {font-weight:650;padding:0}
+.controls label,.row,.ask,.controls button,.request button,.error button {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.controls label {min-height:44px;margin-block:6px}
+.controls input[type="checkbox"] {accent-color:#4760a4;width:21px;height:21px;margin:0}
+.controls p,.request p,.note {font-size:.9rem;color:#485779;margin:7px 0}
+.controls :is(button,textarea,select),.request :is(button,select),.error button {
+  font:inherit;color:#384f88;min-height:44px;padding:8px 12px;border:1px solid #c7cfea;
+  border-radius:12px;background:white;max-width:100%;cursor:pointer;white-space:normal
+}
+.controls textarea {width:100%;font-size:16px;cursor:text}
+.controls :is(button,select):disabled,.request button:disabled {opacity:.55;cursor:default}
+.controls .primary {background:#485994;color:white;font-weight:650;justify-content:center;width:100%}
+.controls .swatch[data-color="sea"] {background:#daf2e9}
+.controls .swatch[data-color="lavender"] {background:#ede1fa}
+.controls .swatch[data-color="periwinkle"] {background:#dfe5ff}
+.controls .swatch[data-color="coral"] {background:#ffe5df}
+.controls .swatch[aria-pressed=true] {border-color:#40518f;box-shadow:0 0 0 1px #40518f}
+.request .row {margin-top:6px}
+.ask {gap:5px;margin-top:4px}
+.ask button[type="button"] {display:inline-flex;align-items:center;gap:6px;padding:6px 11px;min-height:44px;background:#ffffffb8;border-radius:12px;font-size:.85rem;color:#3d508a;font-weight:620}
+.note {display:block;padding:5px 0}
+.error {padding:10px;background:#ffebe6;color:#843a33;border-radius:14px}
+@media (max-width:420px) {
+  .controls,.request {padding:10px 12px}
+  .controls select,.request select {font-size:16px}
+}

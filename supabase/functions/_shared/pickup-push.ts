@@ -73,3 +73,16 @@ export async function sendPickupAlerts(sql:Sql,household?:string) {
   }))
   return {configured:true,accepted}
 }
+
+export async function familyPush(token:string,id:string,body:string) {
+  const config=configuration()
+  if(!config)return 0
+  const jwt=await authorization(config)
+  const result=await fetch('https://api.push.apple.com/3/device/'+token,{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(4500),
+    headers:{authorization:'bearer '+jwt,'apns-topic':'com.dkanneman.pepper','apns-push-type':'alert',
+      'apns-collapse-id':id,'apns-expiration':'0'},
+    body:JSON.stringify({aps:{alert:{title:'Pepper',body},sound:'default'}})
+  }).catch(()=>null)
+  return result?.status||0
+}

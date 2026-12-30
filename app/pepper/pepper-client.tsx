@@ -3,6 +3,7 @@
 import type { CSSProperties, FormEvent } from "react";
 import { PrivateSources, type PrivateSource } from "./private-sources";
 import { SchoolPickups, PickupSettings } from "./school-pickups";
+import { DaySettings, Routine } from "./family-day";
 import { FamilyChores, MyDay } from "./my-day";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1395,6 +1396,8 @@ export function PepperClient() {
   );
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
+  const loadSequence = useRef(0);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [shownPickups, setShownPickups] = useState<string[]>([]);
   const [message, setMessage] = useState("");
@@ -1495,18 +1498,22 @@ export function PepperClient() {
 
   async function load(session = token) {
     if (!session) return;
+    const seq=++loadSequence.current;
     setSyncing(true);
     try {
-      const result = await call({ action: "state", progressive: true }, session);
-      if (activeSessionRef.current !== session) return;
+      const result = await call({ action: "state", progressive: true }, session, AbortSignal.timeout(20000));
+      if (seq!==loadSequence.current || activeSessionRef.current !== session) return;
       setState((current) =>
         current ? { ...current, ...result.state } : result.state,
       );
       if (result.state?.progressive !== true) {
         setLoadedSections(new Set(LAZY_SECTIONS));
       }
+      setSyncFailed(false);
       setLastSyncedAt(new Date());
     } catch (error) {
+      if (seq!==loadSequence.current || activeSessionRef.current !== session) return;
+      setSyncFailed(true);
       const text =
         error instanceof Error ? error.message : "Pepper could not load.";
       if (/unlock|session/i.test(text)) {
@@ -1520,7 +1527,7 @@ export function PepperClient() {
       }
       setMessage(text);
     } finally {
-      setSyncing(false);
+      if(seq===loadSequence.current)setSyncing(false);
     }
   }
 
@@ -3517,9 +3524,13 @@ export function PepperClient() {
                 so you stay on top of everything and miss nothing.
               </p>
               <p className={styles.loginInstructions}>
-                Enter your profile name and PIN. On your first visit, use the
-                one-time invitation code from your family organizer.
+                Returning? Enter your profile name and personal PIN.
               </p>
+              <details className={styles.firstVisit}>
+                <summary>First time using Pepper?</summary>
+                TestFlight installs the app. Ask your family organizer for your Pepper profile name and one-time invitation code.
+                Enter those below, then choose your own PIN. Keep your PIN private.
+              </details>
               <label className={styles.pinLabel}>
                 Profile name
                 <input
@@ -3611,7 +3622,7 @@ export function PepperClient() {
               }
             >
               <RefreshCw size={15} aria-hidden="true" />
-              <span>{syncing ? "Syncing" : "Live"}</span>
+              <span>{syncing ? "Syncing" : syncFailed ? "Retry" : lastSyncedAt?.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}) || "Refresh"}</span>
             </button>
             <button
               type="button"
@@ -3657,6 +3668,9 @@ export function PepperClient() {
           ))}
         </nav>
 
+        {syncFailed && <button type="button" className={styles.quietButton} disabled={syncing} onClick={()=>void load(token)}>
+          Pepper couldn’t refresh. Tap to retry.
+        </button>}
         {calendarConfirmation ? (
           <div className={styles.calendarConfirmation} role="status">
             {calendarConfirmation}
@@ -3677,7 +3691,7 @@ export function PepperClient() {
         {view === "today" ? (
           <>
             {student ? (
-              <MyDay key={state.member.id} member={state.member.id} version={lastSyncedAt}
+              <MyDay name={displayName(state.member)} key={state.member.id} member={state.member.id} version={lastSyncedAt}
                 showPickups={setShownPickups}
                 call={body => call(body, token, AbortSignal.timeout(15000))}
                 changed={() => { if (activeSessionRef.current === token) void load(token); }} />
@@ -3695,14 +3709,27 @@ export function PepperClient() {
                     ? `Next is ${nextEvents[0].title} at ${time(
                         nextEvents[0].starts_at,
                       )}.`
-                    : "Nothing urgent is asking for you right now."}
+                    : "Check your family’s day below."}
               </p>
             </section>}
 
             {actorIsAdult && <FamilyChores key={state.member.id} version={lastSyncedAt}
               call={body => call(body, token, AbortSignal.timeout(15000))}
-              assign={id => setQuickChore(id || "")} />}
+              members={state.members} changed={()=>void load(token)}
+              openEvent={id=>{
+                const event=[...state.events,...(state.monthEvents||[])].find(e=>e.id===id);
+                if(event)setSelectedItem({type:"event",item:event});
+                else setMessage("Refresh Today to check the updated event.");
+              }}
+              assign={id => setQuickChore(id || "")}>
+              <FamilySummary events={state.events} pending={reviewCaptures.filter(c=>c.can_review && c.proposal_decision==="pending").length}
+                conflicts={dayPlan?.conflict_items?.length||0}
+                open={event=>setSelectedItem({type:"event",item:event})}
+                inbox={()=>{setInboxOpen(true);document.getElementById("family-review")?.scrollIntoView({block:"center"});}}/>
+            </FamilyChores>}
             {actorIsAdult && quickChore !== null && <ChoreComposer members={state.members}
+              groupCall={body=>call(body,token,AbortSignal.timeout(30000))}
+              groupSaved={()=>{setQuickChore(null);setMessage("Group assigned. Check the dates in Chores.");void load(token);void refreshDayPlanAfterChange(token);}}
               actor={state.member} initialOwnerMemberId={quickChore} busy={isActionPending("chore:create")}
               onClose={() => setQuickChore(null)}
               onCreate={async draft => {
@@ -3994,7 +4021,7 @@ export function PepperClient() {
 
             {reviewCaptures.length ? (
             <section className={`${styles.details} ${styles.inboxOnly}`}>
-              <details
+              <details id="family-review"
                 open={inboxOpen}
                 onToggle={(event) => setInboxOpen(event.currentTarget.open)}
               >
@@ -4176,6 +4203,7 @@ export function PepperClient() {
             <PickupSettings native={isPepperIOS} call={call} source={state.integrations?.sources?.gmail}
               reload={() => loadSection("connections", true)}
               canScan={["adult_admin", "adult"].includes(state.member.role) && Boolean(state.integrations?.sources?.gmail?.email)} />
+            <DaySettings key={state.member.id} call={body=>call(body,token,AbortSignal.timeout(15000))} adult={actorIsAdult}/>
             {["adult_admin", "adult", "teen"].includes(state.member.role) ? <PrivateSources key={state.member.id}
               sources={state.integrations?.sources} ios={isPepperIOS} syncingMail={isActionPending("connection:email")}
               call={body => body.action === "source_sync" && body.capability === "gmail" ? syncMail(token) : call(body)}
@@ -4481,7 +4509,7 @@ function DayPlanPanel({
         <>
           {visibleConflicts.length || hiddenConflicts.length ? (
             <details className={styles.dayPlanConflicts}>
-              <summary>{visibleConflicts.length} schedule issues to review{hiddenConflicts.length ? ` · ${hiddenConflicts.length} dismissed or snoozed` : ""}</summary>
+              <summary>{visibleConflicts.length} schedule {visibleConflicts.length===1?"issue":"issues"} to review{hiddenConflicts.length ? ` · ${hiddenConflicts.length} dismissed or snoozed` : ""}</summary>
               {visibleConflicts.map((conflict) => (
                 <div className={styles.dayPlanConflict} key={conflict.key}>
                   <span>{conflict.message}</span>
@@ -6885,7 +6913,35 @@ function choreSchedule(task: FamilyTask) {
   return recurrence ? `${dueText} · ${recurrence}` : dueText;
 }
 
+function FamilySummary({events,pending,conflicts,open,inbox}:{
+  events:FamilyEvent[];pending:number;conflicts:number;open:(event:FamilyEvent)=>void;inbox:()=>void;
+}){
+  const today=localDate();
+  const tomorrow=addDateDays(today,1);
+  const shared=events.filter(e=>e.visibility==="household"&&!e.deleted_at&&["confirmed","tentative"].includes(e.status))
+    .sort((a,b)=>Date.parse(a.starts_at)-Date.parse(b.starts_at));
+  const trips=shared.filter(e=>e.kind==="school_pickup" && localDateFor(e.starts_at)===today && e.transport_status!=="completed");
+  const needed=trips.filter(e=>e.transport_status!=="confirmed"||(!e.trusted_driver_id&&!e.transport_owner_member_id));
+  const next=shared.filter(e=>localDateFor(e.starts_at)===tomorrow);
+  return <>
+    {(!!pending||!!conflicts||!!needed.length) && <nav aria-label="Needs your attention">
+      {pending>0 && <button type="button" onClick={inbox}>Review proposals · {pending}</button>}
+      {conflicts>0 && <button type="button" onClick={()=>{
+        const target=document.querySelector<HTMLDetailsElement>("#pepper-day-plan ."+styles.dayPlanConflicts);
+        if(target){target.open=true;target.scrollIntoView({block:"center"});}
+      }}>Review overlaps · {conflicts}</button>}
+      {needed.map(e=><button type="button" key={e.id} onClick={()=>open(e)}>Check driver · {time(e.starts_at)} · {e.title}</button>)}
+    </nav>}
+    {trips.length>needed.length && <small>{trips.length-needed.length} {trips.length-needed.length===1?"pickup":"pickups"} confirmed</small>}
+    {!!next.length && <details className={styles.tomorrowBrief}>
+      <summary>Tomorrow · {time(next[0].starts_at)} · {next[0].title}{next[0].status==="tentative"?" · Tentative":""}</summary>
+      {next.map(e=><button key={e.id} type="button" onClick={()=>open(e)}>{time(e.starts_at)} · {e.title}{e.status==="tentative"?" · Tentative":""}</button>)}
+    </details>}
+  </>;
+}
+
 function ChoreComposer({
+  groupCall,groupSaved,
   members,
   actor,
   initialOwnerMemberId,
@@ -6895,12 +6951,16 @@ function ChoreComposer({
 }: {
   members: PepperState["members"];
   actor: PepperState["member"];
+  groupCall?: (body:Record<string,unknown>)=>Promise<unknown>;
+  groupSaved?:()=>void;
   initialOwnerMemberId?: string;
   busy: boolean;
   onClose: () => void;
   onCreate: (draft: ChoreDraft) => Promise<void>;
 }) {
   const actorIsAdult = ["adult_admin", "adult"].includes(actor.role);
+  const [groupOpen,setGroupOpen]=useState(false);
+  const [groupBusy,setGroupBusy]=useState(false);
   const [draft, setDraft] = useState<ChoreDraft>({
     requestId: crypto.randomUUID(),
     title: "",
@@ -6910,7 +6970,7 @@ function ChoreComposer({
   });
 
   return (
-    <div className={styles.sheetBackdrop} role="presentation" onMouseDown={onClose}>
+    <div className={styles.sheetBackdrop} role="presentation" onMouseDown={groupBusy||busy?undefined:onClose}>
       <form
         className={`${styles.actionSheet} ${styles.choreComposer}`}
         role="dialog"
@@ -6919,10 +6979,10 @@ function ChoreComposer({
         onMouseDown={(event) => event.stopPropagation()}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!busy && draft.title.trim()) void onCreate({ ...draft, title: draft.title.trim() });
+          if (!busy && !groupBusy && !groupOpen && draft.title.trim()) void onCreate({ ...draft, title: draft.title.trim() });
         }}
       >
-        <button type="button" className={styles.sheetClose} onClick={onClose} aria-label="Close">
+        <button type="button" className={styles.sheetClose} onClick={onClose} disabled={busy||groupBusy} aria-label="Close">
           <X size={19} />
         </button>
         <div className={styles.eyebrow}>Family</div>
@@ -6932,6 +6992,7 @@ function ChoreComposer({
         <label className={styles.choreField}>
           Chore
           <input
+            disabled={busy||groupBusy}
             autoFocus
             value={draft.title}
             maxLength={240}
@@ -6943,7 +7004,7 @@ function ChoreComposer({
           Assign to
           <select
             value={draft.ownerMemberId}
-            disabled={!actorIsAdult || busy}
+            disabled={!actorIsAdult || busy || groupBusy}
             onChange={(event) => setDraft({ ...draft, ownerMemberId: event.target.value })}
           >
             {actorIsAdult ? <option value="">Needs an owner</option> : null}
@@ -6956,7 +7017,7 @@ function ChoreComposer({
           <label className={styles.choreField}>
             Due
             <input
-              type="date"
+              type="date" disabled={busy||groupBusy}
               value={draft.dueDate}
               onChange={(event) => setDraft({ ...draft, dueDate: event.target.value })}
             />
@@ -6964,6 +7025,7 @@ function ChoreComposer({
           <label className={styles.choreField}>
             Repeats
             <select
+              disabled={busy||groupOpen||groupBusy}
               value={draft.recurrence}
               onChange={(event) => setDraft({ ...draft, recurrence: event.target.value as ChoreDraft["recurrence"] })}
             >
@@ -6974,11 +7036,14 @@ function ChoreComposer({
             </select>
           </label>
         </div>
+        {actorIsAdult && groupCall && groupSaved && draft.recurrence==="none" &&
+          <Routine toggle={setGroupOpen} saving={setGroupBusy} members={members} call={groupCall} saved={groupSaved} name={draft.title} choose={title=>setDraft({...draft,title})}
+            owner={draft.ownerMemberId} date={draft.dueDate}/>}
         <div className={styles.sheetActions}>
-          <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" disabled={busy || !draft.title.trim()}>
+          <button type="button" disabled={busy||groupBusy} onClick={onClose}>Cancel</button>
+          {!groupOpen && <button type="submit" disabled={busy || !draft.title.trim()}>
             <Plus size={17} aria-hidden="true" /> {busy ? "Adding…" : "Add chore"}
-          </button>
+          </button>}
         </div>
       </form>
     </div>

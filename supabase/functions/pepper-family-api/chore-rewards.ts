@@ -56,7 +56,7 @@ export async function rewardSummary(tx: Tx, household: string, child: string, to
   const current = days.find(d=>d.day===today)
   return {id:child,stars,earned_today:stars.includes(today)||used.has(today),today_ids:current?.chore_ids??[],done:current?.done??0,
     total:current?.total??0,unpaid:credits.filter(c=>!c.settled).map(c=>({id:c.id,confirmed:c.confirmed})),
-    settled:credits.filter(c=>c.settled).length}
+    history:credits.slice(-5).reverse(),settled:credits.filter(c=>c.settled).length}
 }
 
 export async function familyRewards(sql: Sql, actor: Member, today: string, body: Record<string,unknown>) {

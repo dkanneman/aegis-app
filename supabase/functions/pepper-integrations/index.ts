@@ -1,5 +1,6 @@
 import postgres from 'npm:postgres@3.4.7'
-import {sendPickupAlerts} from '../_shared/pickup-push.ts'
+import {sendDayReminders} from '../_shared/day-reminders.ts'
+import {sendPickupAlerts,familyPush} from '../_shared/pickup-push.ts'
 import {beginReadSource,readSourceStatus,discoverReadCalendars,selectReadCalendars,syncReadSource,disconnectReadSource,scanSchoolMail} from '../_shared/planning-source-runtime.ts'
 
 const SUPABASE_URL=Deno.env.get('SUPABASE_URL')||''
@@ -83,6 +84,7 @@ Deno.serve(async(req:Request)=>{
       }else if(req.headers.get('x-pepper-pickup-worker')!==workerKey)return denied()
       const scan=await scanSchoolMail(sql,readConfig).catch(()=>({checked:false,error:'School scan failed'}))
       const push=await sendPickupAlerts(sql)
+      if(push.configured)await sendDayReminders(sql,familyPush).catch(()=>console.error('Family reminders unavailable'))
       if(tick!==null)return json(req,{ok:!('error' in scan)},'error' in scan?503:200)
       return json(req,{scan,push},'error' in scan?503:200)
     }catch{return json(req,{error:'Pickup delivery unavailable.'},503)}

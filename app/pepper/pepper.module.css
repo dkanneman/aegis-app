@@ -6479,3 +6479,11 @@ button.morningBriefOutcome {
     transition: none;
   }
 }
+
+.firstVisit,.tomorrowBrief {font-size:.92rem;line-height:1.45;color:#394978}
+.firstVisit summary,.tomorrowBrief summary {min-height:44px;padding:11px 0;cursor:pointer;font-weight:650}
+.tomorrowBrief button {width:100%}
+@media (max-width:600px) {
+  .topbarActions .syncStatus {min-width:44px;min-height:44px}
+  .choreComposer {overflow-y:auto;max-height:86dvh;overscroll-behavior:contain}
+}

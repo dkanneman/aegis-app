@@ -43,6 +43,7 @@ export function PrivateSources({ sources, call, ios, onChanged, syncingMail }: {
   async function sync(capability: string) {
     try {
       const result = await call({ action: "source_sync", capability });
+      if(result.ok!==true)throw new Error("Sync wasn’t confirmed. Check access and retry.");
       setMessage(`Sync completed. ${String(result.coverage || "")}`);
     } finally { await onChanged(); }
   }

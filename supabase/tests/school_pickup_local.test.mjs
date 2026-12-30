@@ -512,6 +512,85 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     }
     await myDayFlow({mom,kid,sibling,call})
   })
+  await t.test('Family Day routines commit together, replays are stable, and requests stay with their actors',async()=>{
+    const items=['Collect towels','Sort laundry'].map(title=>({title,owner_member_id:kid.id,due_date:today,request_id:randomUUID()}))
+    await call(kid,'chore_batch',{items},403)
+    await call(mom,'chore_batch',{items:[items[0],{...items[1],owner_member_id:outsider.id}]},400)
+    assert.equal((await sql`select id from public.tasks where title='Collect towels'`).length,0)
+    const batch=await call(mom,'chore_batch',{items})
+    assert.deepEqual((await call(mom,'chore_batch',{items})).ids,batch.ids)
+    const day=await call(kid,'my_day')
+    const [swap,help]=batch.ids.map(item_id=>({item_id,version:day.tasks.find(t=>t.id===item_id).updated_at}))
+    const request={...swap,kind:'swap'}
+    await call(sibling,'day_request',request,409)
+    await call(mom,'day_request',request,403)
+    await call(kid,'day_request',request)
+    await call(kid,'day_request',request)
+    await call(kid,'day_request',{...help,kind:'help'})
+    await call(kid,'day_request',{item_id:practice.id,version:practice.revision,kind:'change'})
+    const open=async who=>(await call(who,'family_day')).requests.filter(r=>[...batch.ids,practice.id].includes(r.item_id))
+    assert.equal((await open(outsider)).length,0)
+    assert.equal((await open(sibling)).length,0)
+    const requests=await open(dad)
+    assert.equal(requests.length,3)
+    const review={request_id:requests.find(r=>r.kind==='swap').id,decision:'reassigned',assigned_id:sibling.id}
+    await call(kid,'day_review',review,403)
+    await call(outsider,'day_review',review,403)
+    await call(mom,'day_review',{...review,assigned_id:outsider.id},403)
+    await Promise.all([call(mom,'day_review',review),call(dad,'day_review',review)])
+    await call(mom,'day_review',{...review,decision:'declined'},409)
+    assert.equal((await open(dad)).length,2)
+    assert.equal((await sql`select id from public.audit_log where dedupe_key=${'swap:'+review.request_id}`).length,1)
+    assert.ok((await call(sibling,'my_day')).tasks.some(t=>t.id===swap.item_id))
+    await sql`update public.tasks set status='canceled',updated_at=clock_timestamp() where id=${help.item_id}`
+    assert.equal((await open(mom)).length,1)
+    await call(mom,'day_review',{request_id:requests.find(r=>r.kind==='help').id,decision:'seen'},409)
+    assert.equal((await sql`select revision::int from public.events where id=${practice.id}`)[0].revision,practice.revision)
+  })
+  await t.test('Optional reminders respect quiet hours, privacy, device ownership, retry and deduplication',async()=>{
+    const {sendDayReminders}=await import('../functions/_shared/day-reminders.ts')
+    const {familyPush}=await import('../functions/_shared/pickup-push.ts')
+    const old=(await call(kid,'family_day')).prefs
+    await call(kid,'day_settings',{...old,alerts:[]})
+    const token=mom.device
+    await call(mom,'pickup_device',{token})
+    const send=()=>sendDayReminders(sql,familyPush)
+    assert.equal(await send(),0)
+    const [{hour}]=await sql`select extract(hour from now() at time zone 'America/Los_Angeles')::int as hour`
+    const current=await call(mom,'family_day')
+    const prefs={...current.prefs,alerts:['requests'],color:'coral',quiet_start:hour,quiet_end:(hour+1)%24,favorites:['Water plants']}
+    const saved=await call(mom,'day_settings',prefs)
+    assert.equal(saved.registered,true)
+    assert.equal(saved.prefs.color,'coral')
+    assert.equal(await send(),0)
+    assert.deepEqual((await call(sibling,'family_day')).prefs.favorites,[])
+    await call(mom,'day_settings',prefs,409)
+    await call(mom,'day_settings',{...saved.prefs,quiet_end:hour})
+    rejectPush=true
+    assert.equal(await send(),0)
+    rejectPush=false
+    await sql`update private.day_push set retry_at=now() where session_id=${mom.session_id}`
+    const sends=await Promise.all([send(),send()])
+    assert.equal(sends.reduce((a,b)=>a+b,0),1)
+    assert.equal(pushes.at(-1),token)
+    assert.equal(await send(),0)
+    await call(kid,'pickup_device',{token})
+    assert.equal((await call(mom,'family_day')).registered,false)
+    assert.equal(await send(),0)
+    const settings=(await call(kid,'family_day')).prefs
+    await call(kid,'day_settings',{...settings,alerts:['activity'],quiet_start:0,quiet_end:0})
+    const [lesson]=await sql`insert into public.events(household_id,title,person_slug,kind,starts_at,owner_member_id,visibility,status)
+      values(${home.id},'Evening practice',${kid.slug},'event',now()+interval '20 minutes',${mom.id},'household','confirmed') returning id`
+    assert.equal(await send(),1)
+    assert.equal(await send(),0)
+    await sql`update public.events set starts_at=now()+interval '35 minutes' where id=${lesson.id}`
+    assert.equal(await send(),1)
+    await sql`update public.events set status='canceled' where id=${lesson.id}`
+    assert.equal(await send(),0)
+    assert.equal((await sql`select 1 from pg_class where relnamespace='private'::regnamespace
+      and relname in ('day_requests','day_preferences','day_push') and relrowsecurity
+      and not has_table_privilege('authenticated',oid,'SELECT') and not has_table_privilege('anon',oid,'SELECT')`).length,3)
+  })
   await sql`update public.member_sessions set revoked_at=now() where session_id=${dad.session_id}`
   await call(dad,'pickup_feed',{},401)
   assert.ok(connection.id)
