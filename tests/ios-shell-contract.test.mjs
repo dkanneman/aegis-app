@@ -102,6 +102,10 @@ test("the native SwiftUI Health Bridge owns read-only HealthKit and member-scope
   assert.match(plistText, /<key>NSHealthUpdateUsageDescription<\/key>/);
   assert.match(entitlementText, /<key>com\.apple\.developer\.healthkit<\/key>\s*<true\/>/);
   assert.match(storeText, /import HealthKit/);
+  assert.match(appText, /\.presentationDetents\(\[\.large\]\)/);
+  assert.match(storeText, /healthError\.code == \.errorNoData/);
+  assert.match(storeText, /guard values\.0 != nil \|\| values\.1 != nil/);
+  assert.match(storeText, /receipt\.ok, receipt\.metric_date == snapshot\.metricDate/);
   assert.match(storeText, /requestAuthorization\(toShare: \[\], read: types\)/);
   assert.match(storeText, /\.stepCount/);
   assert.match(storeText, /\.appleExerciseTime/);

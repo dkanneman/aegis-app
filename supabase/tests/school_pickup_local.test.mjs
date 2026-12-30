@@ -50,6 +50,14 @@ globalThis.fetch=async (input,init)=>{
 }
 await import('../functions/pepper-integrations/index.ts')
 const integration=handler
+// Only the loopback fixture substitutes non-TLS postgres. The hosted ingest requires TLS.
+const localPg=`import pg from ${JSON.stringify(import.meta.resolve('postgres'))};export default function(url,opts){if(url!==${JSON.stringify(url)})throw Error('loopback only');return pg(url,{...opts,ssl:false})}`
+const hook=registerHooks({resolve(s,ctx,next){return next(s==='npm:postgres@3.4.7'?'data:text/javascript,'+encodeURIComponent(localPg):s,ctx)}})
+await import('../functions/pepper-health-ingest/index.ts')
+hook.deregister()
+const ingest=handler
+await import('../functions/pepper-tell-v2/index.ts')
+const tell=handler
 await import('../functions/pepper-horizon/index.ts')
 const horizon=handler
 await import('../functions/pepper-family-api/index.ts')
@@ -71,6 +79,10 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
     await sql`alter table public.${sql(table)} enable row level security`
   }
   const [home,other]=await sql`insert into public.households(slug,name) values(${randomUUID()},'[PEPPER TEST]'),(${randomUUID()},'[PEPPER TEST]') returning id`
+  const tokenDDL=foundation.split(';').map(s=>s.trim()).find(s=>s.startsWith('create table if not exists private.health_ingest_tokens ('))
+  assert.ok(tokenDDL)
+  await sql.unsafe(tokenDDL)
+  await sql`alter table private.health_ingest_tokens enable row level security`
   async function member(name,role,h=home){
     const [person]=await sql`insert into public.household_members(household_id,slug,display_name,role)
       values(${h.id},${name.toLowerCase()+messageId},${name},${role}) returning id,slug`
@@ -82,6 +94,39 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
   const mom=await member('ParentOne','adult_admin'),dad=await member('ParentTwo','adult'),kid=await member('StudentOne','teen')
   const usual=await member('UsualDriver','adult')
   const sibling=await member('Sibling','child'), outsider=await member('Elsewhere','adult',other)
+  await t.test('private iPhone pairing, partial readings, repeat upload, re-pair and disconnected rollback',async()=>{
+    const pair=async()=> (await call(mom,'health_pair',{client:'native_ios'})).pairing_token
+    const key=await pair()
+    assert.ok(key?.length>=32)
+    const status=async p=>(await call(p,'integration_status')).apple_health
+    const submit=async(k,body,expected=200)=>{
+      const res=await ingest(new Request('http://127.0.0.1:54321',{method:'POST',headers:{'x-pepper-health-token':k},
+        body:JSON.stringify({metric_date:deliveryDay,...body})}))
+      assert.equal(res.status,expected)
+      if(res.ok)assert.deepEqual(await res.json(),{ok:true,metric_date:deliveryDay})
+    }
+    await submit(key,{},400)
+    assert.equal((await status(mom)).connected,false)
+    await submit(key,{step_count:15})
+    const first=await status(mom)
+    assert.equal(first.connected,true)
+    assert.equal(first.latest.active_minutes,null)
+    assert.equal(first.latest.metric_date,deliveryDay)
+    const answer=await call(mom,'tell',{text:'How many steps do I have?'},200,tell)
+    assert.match(answer.answer.items[0],/unavailable/)
+    await submit(key,{active_minutes:8})
+    await submit(key,{active_minutes:8})
+    assert.equal((await status(mom)).latest.step_count,15)
+    assert.equal((await sql`select id from public.health_daily_metrics where member_id=${mom.id}`).length,1)
+    for(const p of [dad,kid,outsider])assert.equal((await status(p)).latest,null)
+    const newer=await pair()
+    await submit(key,{step_count:20},401)
+    await submit(newer,{step_count:0})
+    assert.equal((await status(mom)).latest.step_count,0)
+    await sql`update public.integration_connections set status='disconnected' where member_id=${mom.id} and provider='apple_health'`
+    await submit(newer,{step_count:60},401)
+    assert.equal((await status(mom)).latest.step_count,0)
+  })
   const [profile]=await sql`insert into private.school_profiles(household_id,student_member_id,academic_year,school_name,district_name,normal_dismissal_local,first_day,last_day,source_label,source_url,source_checked_on)
     values(${home.id},${kid.id},'2026-27','Harbor Elementary','Test district','15:00',current_date-30,current_date+40,'fixture','https://example.invalid',current_date) returning id`
   await sql`insert into private.school_schedule_rules(school_profile_id,rule_kind,title,days_of_week,dismissal_local,starts_on,ends_on,source_label,source_url,source_checked_on)

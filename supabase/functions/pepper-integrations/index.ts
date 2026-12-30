@@ -46,8 +46,8 @@ async function memberFromSession(token:string){
 
 async function status(member:Member){
   const health=await sql`select status,last_synced_at,last_error from public.integration_connections where household_id=${member.household_id}::uuid and member_id=${member.id}::uuid and provider='apple_health'`
-  const latest=await sql`select metric_date,step_count,step_goal,active_minutes,source,source_updated_at from public.health_daily_metrics where household_id=${member.household_id}::uuid and member_id=${member.id}::uuid order by metric_date desc limit 1`
-  return {apple_health:{connected:health[0]?.status==='connected',...(health[0]||{}),latest:latest[0]||null}}
+  const latest=await sql`select metric_date::text as metric_date,step_count,step_goal,active_minutes,source,source_updated_at from public.health_daily_metrics where household_id=${member.household_id}::uuid and member_id=${member.id}::uuid and source='apple_health' order by metric_date desc limit 1`
+  return {apple_health:{connected:health[0]?.status==='connected'&&Boolean(latest[0]),...(health[0]||{}),latest:latest[0]||null}}
 }
 
 async function pairHealth(member:Member,client:unknown){

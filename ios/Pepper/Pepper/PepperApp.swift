@@ -177,7 +177,7 @@ private struct PepperRootView: View {
         }
         .sheet(isPresented: $browser.showsHealthBridge) {
             PepperHealthBridgeView(store: healthBridge, browser: browser)
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
     }

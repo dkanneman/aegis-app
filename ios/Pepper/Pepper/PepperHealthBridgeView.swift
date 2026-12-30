@@ -10,9 +10,9 @@ struct PepperHealthBridgeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     header
-                    metrics
                     status
                     syncButton
+                    metrics
                     privacy
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -66,7 +66,7 @@ struct PepperHealthBridgeView: View {
     private var metrics: some View {
         HStack(spacing: 0) {
             metric(
-                value: store.snapshot.map { $0.stepCount.formatted() } ?? "--",
+                value: store.snapshot?.stepCount?.formatted() ?? "--",
                 label: "Steps",
                 symbol: "figure.walk"
             )
@@ -75,7 +75,7 @@ struct PepperHealthBridgeView: View {
                 .padding(.vertical, 4)
 
             metric(
-                value: store.snapshot.map { $0.activeMinutes.formatted() } ?? "--",
+                value: store.snapshot?.activeMinutes?.formatted() ?? "--",
                 label: "Active minutes",
                 symbol: "timer"
             )
@@ -179,7 +179,7 @@ struct PepperHealthBridgeView: View {
         case .uploading:
             return "Updating Pepper"
         case .synced:
-            return "Pepper is current"
+            return store.snapshot?.isPartial == true ? "Partial summary synced" : "Summary synced"
         case .failed:
             return "Health Bridge needs attention"
         }
@@ -199,7 +199,12 @@ struct PepperHealthBridgeView: View {
             return "Sending the daily summary to your private Pepper profile."
         case .synced:
             guard let snapshot = store.snapshot else { return "Today's summary is synced." }
-            return "Synced at \(snapshot.syncedAt.formatted(date: .omitted, time: .shortened))."
+            let time = snapshot.syncedAt.formatted(date: .omitted, time: .shortened)
+            if snapshot.isPartial {
+                let missing = snapshot.stepCount == nil ? "Steps" : "Exercise minutes"
+                return "Synced at \(time). \(missing) unavailable. Check today’s activity and Pepper’s read access in Health."
+            }
+            return "Synced at \(time)."
         case let .failed(message):
             return message
         }

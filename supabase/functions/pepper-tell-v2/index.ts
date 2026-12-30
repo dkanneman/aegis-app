@@ -234,8 +234,8 @@ async function answerQuestion(m: Member, query: PepperQuestionIntent): Promise<A
     const latest = rows[0]
     return {
       title: 'Your health',
-      summary: `${(latest.step_count || 0).toLocaleString('en-US')} steps`,
-      items: [`${latest.active_minutes || 0} active minutes · ${latest.metric_date}`],
+      summary: latest.step_count == null ? 'Steps unavailable' : `${latest.step_count.toLocaleString('en-US')} steps`,
+      items: [`${latest.active_minutes == null ? 'Exercise minutes unavailable' : latest.active_minutes + ' active minutes'} · ${latest.metric_date}`],
     }
   }
 

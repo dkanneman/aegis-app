@@ -9,9 +9,10 @@ struct PepperHealthBridgeMember: Equatable {
 
 struct PepperHealthSnapshot: Equatable {
     let metricDate: String
-    let stepCount: Int
-    let activeMinutes: Int
+    let stepCount: Int?
+    let activeMinutes: Int?
     let syncedAt: Date
+    var isPartial: Bool { stepCount == nil || activeMinutes == nil }
 }
 
 enum PepperHealthBridgePhase: Equatable {
@@ -43,7 +44,7 @@ final class PepperHealthBridgeStore: ObservableObject {
     }
 
     func activate(for member: PepperHealthBridgeMember) {
-        if self.member?.id != member.id {
+        if self.member?.id != member.id || snapshot.map({ $0.metricDate != Self.metricDateFormatter.string(from: Date()) }) == true {
             snapshot = nil
             phase = .ready
         }
@@ -84,11 +85,13 @@ final class PepperHealthBridgeStore: ObservableObject {
                 to: now
             )
             let values = try await (steps, activeMinutes)
+            guard values.0 != nil || values.1 != nil else { throw PepperHealthBridgeError.noReadings }
+            guard self.member?.id == member.id else { throw PepperHealthBridgeError.sessionRequired }
             let metricDate = Self.metricDateFormatter.string(from: now)
             let dailySnapshot = PepperHealthSnapshot(
                 metricDate: metricDate,
-                stepCount: max(0, Int(values.0.rounded())),
-                activeMinutes: max(0, Int(values.1.rounded())),
+                stepCount: values.0.map { max(0, Int($0.rounded())) },
+                activeMinutes: values.1.map { max(0, Int($0.rounded())) },
                 syncedAt: now
             )
 
@@ -108,11 +111,13 @@ final class PepperHealthBridgeStore: ObservableObject {
                 try await upload(dailySnapshot, with: pairing)
             }
 
+            guard self.member?.id == member.id else { return nil }
             snapshot = dailySnapshot
             isPaired = true
             phase = .synced
             return dailySnapshot
         } catch {
+            guard self.member?.id == member.id else { return nil }
             let message = (error as? LocalizedError)?.errorDescription
                 ?? "Pepper could not sync Apple Health. Try again."
             phase = .failed(message)
@@ -212,7 +217,7 @@ final class PepperHealthBridgeStore: ObservableObject {
         unit: HKUnit,
         from start: Date,
         to end: Date
-    ) async throws -> Double {
+    ) async throws -> Double? {
         try await withCheckedThrowingContinuation { continuation in
             let predicate = HKQuery.predicateForSamples(
                 withStart: start,
@@ -224,12 +229,16 @@ final class PepperHealthBridgeStore: ObservableObject {
                 quantitySamplePredicate: predicate,
                 options: .cumulativeSum
             ) { _, statistics, error in
+                if let healthError = error as? HKError, healthError.code == .errorNoData {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 if let error {
                     continuation.resume(throwing: error)
                     return
                 }
                 continuation.resume(
-                    returning: statistics?.sumQuantity()?.doubleValue(for: unit) ?? 0
+                    returning: statistics?.sumQuantity()?.doubleValue(for: unit)
                 )
             }
             healthStore.execute(query)
@@ -268,6 +277,10 @@ final class PepperHealthBridgeStore: ObservableObject {
             throw PepperHealthBridgeError.server(
                 Self.serverMessage(from: data) ?? "Pepper could not store today's health summary."
             )
+        }
+        guard let receipt = try? JSONDecoder().decode(PepperHealthReceipt.self, from: data),
+              receipt.ok, receipt.metric_date == snapshot.metricDate else {
+            throw PepperHealthBridgeError.invalidResponse
         }
     }
 
@@ -315,10 +328,15 @@ private struct PepperHealthPairResponse: Decodable {
     }
 }
 
+private struct PepperHealthReceipt: Decodable {
+    let ok: Bool
+    let metric_date: String
+}
+
 private struct PepperHealthUpload: Encodable {
     let metricDate: String
-    let stepCount: Int
-    let activeMinutes: Int
+    let stepCount: Int?
+    let activeMinutes: Int?
 
     enum CodingKeys: String, CodingKey {
         case metricDate = "metric_date"
@@ -398,6 +416,7 @@ private final class PepperHealthPairingVault {
 }
 
 private enum PepperHealthBridgeError: LocalizedError {
+    case noReadings
     case healthUnavailable
     case authorizationFailed
     case sessionRequired
@@ -409,6 +428,8 @@ private enum PepperHealthBridgeError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .noReadings:
+            return "No readable activity yet today. Open Health, check today’s activity and Pepper’s read permissions, then try again. Nothing was uploaded."
         case .healthUnavailable:
             return "Apple Health is not available on this iPhone."
         case .authorizationFailed:
