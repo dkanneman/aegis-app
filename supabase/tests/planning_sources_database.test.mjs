@@ -35,6 +35,13 @@ globalThis.fetch=async(input,init={})=>{
   if(u.pathname.endsWith('/events')) {
     assert.ok(u.pathname.includes(encodeURIComponent('source@example.invalid')))
     assert.equal(u.searchParams.get('singleEvents'),'true');assert.equal(u.searchParams.get('showDeleted'),'true')
+    if(mode==='series')return Response.json({items:[1,2,3,4,5].map(n=>{
+      // Earlier and later instances moved across the selected occurrence; unrelated series shares the title.
+      const day=n===1?18:n===3?10:n+10
+      return {id:'run'+n,summary:'[PEPPER TEST] Track',status:'confirmed',
+        start:{date:'2027-01-'+day},end:{date:'2027-01-'+(day+1)},
+        originalStartTime:{date:'2027-01-'+(n+10)},recurringEventId:n<=3?'track':'unrelated',iCalUID:n<=3?'a':'b'}
+    })})
     if(mode==='failure')return Response.json({error:'unavailable'},{status:503})
     return Response.json({items:[{id:'event1',summary:'[PEPPER TEST] existing',status:eventCanceled?'cancelled':'confirmed',start:{dateTime:'2026-09-30T09:00:00-07:00'},end:{dateTime:'2026-09-30T10:00:00-07:00'},iCalUID:'instance1'}]})
   }
@@ -118,8 +125,8 @@ test('source cancellation and deselection remove only private cached inputs',asy
   assert.equal(providerWrites,0)
 })
 test('private source tables deny browser roles and have RLS enabled',async()=>{
-  const rows=await sql`select c.relrowsecurity,has_table_privilege('anon',c.oid,'SELECT') as anon,has_table_privilege('authenticated',c.oid,'SELECT') as browser from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='private' and c.relname in ('planning_source_connections','planning_source_oauth','planning_source_items')`
-  assert.equal(rows.length,3);for(const r of rows){assert.equal(r.relrowsecurity,true);assert.equal(r.anon,false);assert.equal(r.browser,false)}
+  const rows=await sql`select c.relrowsecurity,has_table_privilege('anon',c.oid,'SELECT') as anon,has_table_privilege('authenticated',c.oid,'SELECT') as browser from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='private' and c.relname in ('planning_source_connections','planning_source_oauth','planning_source_items','calendar_exclusions')`
+  assert.equal(rows.length,4);for(const r of rows){assert.equal(r.relrowsecurity,true);assert.equal(r.anon,false);assert.equal(r.browser,false)}
 })
 test('disconnect removes only the acting member capability and its Vault token without provider writes',async()=>{
   const [{vault_secret_id:secret}]=await sql`select vault_secret_id from private.planning_source_connections where member_id=${member} and capability='gmail'`
@@ -132,7 +139,7 @@ test('disconnect removes only the acting member capability and its Vault token w
   assert.ok((await readSourceStatus(sql,actor)).calendar_read)
   assert.equal(providerWrites,0)
 })
-test('deployed handlers authenticate, return through native OAuth, and build the private plan after reload',async()=>{
+test('deployed handlers authenticate, return through native OAuth, and build the private plan after reload',async t=>{
   const pools=[]
   globalThis.__pepperReadTestPools=pools
   const wrapper=`import pg from ${JSON.stringify(process.env.PEPPER_TEST_POSTGRES_MODULE)}; export default function(url,options){if(new URL(url).hostname!=='127.0.0.1')throw Error('Local database only');const sql=pg(url,options);globalThis.__pepperReadTestPools.push(sql);return sql}`
@@ -169,6 +176,7 @@ test('deployed handlers authenticate, return through native OAuth, and build the
       assert.equal(body.plan.source_status.calendar_read.status,'connected')
       assert.ok(!JSON.stringify(body).includes('DUMMY'))
     }
+    await t.test('Hide and restore only my imports across sync, replay and moved recurring dates',()=>testCalendarVisibility(api,token))
     mode='transport_failure'
     const partial=await (await api({action:'day_plan',refresh_sources:true})).json()
     assert.match(partial.plan.headline,/incomplete/)
@@ -176,6 +184,7 @@ test('deployed handlers authenticate, return through native OAuth, and build the
     mode='ok'
     await sql`update public.member_sessions set revoked_at=now() where session_id=${session}`
     assert.equal((await api({action:'day_plan'})).status,401)
+    assert.equal((await api({action:'calendar_visibility',operation:'list'})).status,401)
     await sql`update public.member_sessions set revoked_at=null where session_id=${session}`
     assert.equal(providerWrites,0)
   } finally {
@@ -183,12 +192,63 @@ test('deployed handlers authenticate, return through native OAuth, and build the
     for(const pool of pools)await pool.end({timeout:2})
   }
 })
+async function testCalendarVisibility(api,token){
+    const visibility=(operation,values={},credential=token)=>api({action:'calendar_visibility',operation,...values},credential)
+    const event_id='source:source@example.invalid:event1'
+    assert.equal((await visibility('list',{},randomUUID())).status,401)
+    const preview=await visibility('preview',{event_id})
+    assert.equal(preview.status,200)
+    const {event}=await preview.json()
+    assert.equal(event.id,event_id)
+    assert.equal(event.can_hide_future,false)
+    assert.equal((await visibility('hide',{event_id,scope:'future',series_id:'forged'})).status,409)
+    assert.equal((await visibility('hide',{event_id:randomUUID(),scope:'one'})).status,404)
+    const [{token:second}]=await sql`insert into public.member_sessions(session_id,member_id,expires_at)
+      values(${randomUUID()},${other},now()+interval '1 day') returning token`
+    await sql`insert into private.planning_source_connections(household_id,member_id,capability,subject,email,scopes,vault_secret_id)
+      values(${household},${other},'calendar_read','second-test','other@example.invalid','dummy',${randomUUID()})`
+    assert.equal((await visibility('hide',{event_id,scope:'one',member_id:member},second)).status,404)
+    assert.equal((await visibility('hide',{event_id,scope:'one',revision:'old'})).status,409)
+    const hide=()=>visibility('hide',{event_id,scope:'one',revision:event.revision})
+    for (const r of await Promise.all([hide(),hide()])) assert.equal(r.status,200)
+    await syncReadSource(sql,actor,'calendar_read',config)
+    assert.equal((await sourceItems(sql,actor)).events.length,0)
+    assert.equal((await sourceItems(sql,actor)).emails.length,1)
+    const {hidden}=await (await visibility('list')).json()
+    assert.equal(hidden.length,1)
+    const rule_id=hidden[0].id
+    assert.deepEqual((await (await visibility('list',{},second)).json()).hidden,[])
+    assert.equal((await visibility('restore',{rule_id},second)).status,404)
+    assert.equal((await sourceItems(sql,actor)).events.length,0)
+    assert.equal((await visibility('restore',{rule_id})).status,200)
+    assert.equal((await sourceItems(sql,actor)).events[0].id,event_id)
+    assert.equal(providerWrites,0)
+    const [owned]=await sql`insert into public.events(household_id,title,kind,visibility,owner_member_id,starts_at,external_calendar_id,external_event_id)
+      values(${household},'[PEPPER TEST] original','event','household',${member},'2026-09-30T16:00:00Z','source@example.invalid','event1') returning id`
+    assert.equal((await visibility('preview',{event_id})).status,409)
+    assert.equal((await hide()).status,409)
+    await sql`delete from public.events where id=${owned.id} and household_id=${household}`
+    mode='series'
+    await syncReadSource(sql,actor,'calendar_read',config)
+    const ids=async()=> (await sourceItems(sql,actor)).events.map(e=>e.external_event_id).sort()
+    const anchor='source:source@example.invalid:run2'
+    const details=await (await visibility('preview',{event_id:anchor})).json()
+    assert.equal(details.event.can_hide_future,true)
+    assert.equal((await visibility('hide',{event_id:anchor,revision:details.event.revision,scope:'future'})).status,200)
+    await syncReadSource(sql,actor,'calendar_read',config)
+    assert.deepEqual(await ids(),['run1','run4','run5'])
+    const rules=await (await visibility('list')).json()
+    assert.equal(rules.hidden[0].future,true)
+    assert.equal((await visibility('restore',{rule_id:rules.hidden[0].id})).status,200)
+    assert.deepEqual(await ids(),['run1','run2','run3','run4','run5'])
+    assert.equal(providerWrites,0)
+}
 after(async()=>{
   globalThis.fetch=actualFetch
   await sql`delete from vault.secrets where id in(select vault_secret_id from private.planning_source_connections where member_id=${member})`
-  await sql`delete from private.planning_source_connections where member_id=${member}`
+  await sql`delete from private.planning_source_connections where member_id in (${member},${other})`
   await sql`delete from private.planning_source_oauth where member_id=${member}`
-  await sql`delete from public.member_sessions where member_id=${member}`
+  await sql`delete from public.member_sessions where member_id in (${member},${other})`
   await sql`delete from public.household_members where household_id=${household}`
   await sql`delete from public.households where id=${household}`
   await sql.end()

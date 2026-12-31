@@ -6487,3 +6487,67 @@ button.morningBriefOutcome {
   .topbarActions .syncStatus {min-width:44px;min-height:44px}
   .choreComposer {overflow-y:auto;max-height:86dvh;overscroll-behavior:contain}
 }
+
+.dayPlanEntry:has(.hideCalendar) .dayPlanRow {
+  padding-right: 66px;
+}
+
+.hideCalendar, .visibilityRow button {
+  min-height: 44px;
+  min-width: 46px;
+  padding: 0 9px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  color: var(--pepper-midnight-sea);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.hideCalendar {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.calendarVisibility {
+  box-sizing: border-box;
+  width: min(540px, calc(100vw - 24px));
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  color: var(--pepper-ink);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.calendarVisibility::backdrop {
+  background: rgba(19, 35, 51, 0.4);
+}
+
+.calendarVisibility input {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  font-size: 16px;
+  padding: 12px;
+  background: white;
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.calendarVisibility h3 { margin: 18px 0 6px; }
+.calendarVisibility p { margin: 8px 0; }
+.calendarVisibility .sheetActions { display: grid; }
+.visibilityRow {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  border-bottom: 1px solid var(--line);
+  padding: 12px 0;
+  gap: 8px;
+}
+.visibilityRow small { display: block; color: var(--muted); }

@@ -1,3 +1,4 @@
+import {calendarVisibility} from './calendar-visibility.ts'
 import {familyDay} from './family-day.ts'
 import postgres from 'npm:postgres@3.4.7'
 import {chooseMealWeek,uniqueGroceriesForWeek,wantsMealPlanRefresh} from './meal-planning.ts'
@@ -1253,6 +1254,7 @@ if(action==='pin_setup'){
 const token=req.headers.get('x-pepper-session')||'';const member=await validSession(token);if(!member)return json(req,{error:'Unlock Pepper again to continue.',code:'session_required'},401);await sql`update public.member_sessions set last_seen_at=now() where token=${token}::uuid`;
 if(action==='logout'){await sql`update public.member_sessions set revoked_at=now() where token=${token}::uuid`;return json(req,{ok:true})}
 if(['family_day','day_settings','day_request','day_review'].includes(action))return json(req,await familyDay(sql,member,b))
+if(action==='calendar_visibility')return json(req,await calendarVisibility(sql,member,b))
 if(action==='chore_batch')return json(req,await createChoreBatch(member,b))
 if(action==='pickup_feed')return json(req,await pickupFeed(sql,member))
 if(action==='my_day')return json(req,await studentDay(sql,member,dateLA(),TZ))
@@ -1383,6 +1385,7 @@ if(action==='integration_status'){const r=await proxy(INTEGRATIONS,headers,{acti
 return json(req,{error:'Unknown Pepper action.',code:'unknown_action'},400)
 }catch(e){
   const status=typeof (e as any)?.status==='number'?(e as any).status:500
+  if(action==='calendar_visibility')return json(req,{error:status<500 && e instanceof Error?e.message:'Could not confirm calendar visibility. Check your hidden events before retrying.'},status)
   if(action==='my_day')return json(req,{error:'Could not load My Day. Refresh and try again.'},status)
   if(action==='family_rewards'||action==='family_credit')return json(req,{error:status<500&&e instanceof Error?e.message:'Check family rewards again before retrying.'},status)
   if(action.startsWith('pickup_')||action.startsWith('school_')){

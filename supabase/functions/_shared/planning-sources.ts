@@ -43,7 +43,13 @@ export function normalizeSourceEvent(event: GoogleReadEvent, calendar: {id:strin
   const end = allDay ? localMidnight(event.end?.date || '',zone) : event.end?.dateTime
   if (!start || !end || !Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(end)) || Date.parse(end)<=Date.parse(start)) throw new Error('Calendar returned an unresolved event time.')
   const recurrence = event.originalStartTime?.date || (event.originalStartTime?.dateTime ? new Date(event.originalStartTime.dateTime).toISOString() : allDay ? event.start!.date : new Date(start).toISOString())
+  // Use Google's original slot even when an individual practice was moved.
+  const original = event.originalStartTime
+  const slot = original?.date ? localMidnight(original.date,original.timeZone || zone)
+    : original?.dateTime ? new Date(original.dateTime).toISOString() : null
   return {
+    series_id:event.recurringEventId && slot ? event.recurringEventId : null,
+    original_slot:slot,
     id:`source:${sourceId}`, source_id:sourceId, external_event_id:event.id, external_calendar_id:calendar.id,
     title:event.summary || 'Private calendar commitment', starts_at:new Date(start).toISOString(), ends_at:new Date(end).toISOString(),
     all_day:allDay, blocks_time:event.transparency!=='transparent', status:event.status || 'confirmed',

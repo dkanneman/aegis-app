@@ -18,12 +18,13 @@ export async function myDayFlow({mom,kid,sibling,call}) {
   try {
     const members=[mom,kid,sibling].map(({id,slug},i)=>({id,slug,role:['adult_admin','teen','child'][i],display_name:['Parent','Alex','Sam'][i]}))
     const errors=[]
-    const view=async (actor,width)=>{
+    const view=async (actor,width,withCalendar=false)=>{
       const page=await browser.newPage({viewport:{width,height:825},isMobile:true,hasTouch:true,timezoneId:'America/Los_Angeles'})
       page.setDefaultTimeout(5200)
       page.on('pageerror',e=>errors.push(e.message))
       const member=members.find(m=>m.id===actor.id)
       const state={member,members,events:[],groceries:[],familyTasks:[],privateTasks:[],captures:[],consequences:[],meals:[],integrations:{},progressive:true}
+      if(withCalendar)state.integrations.sources={calendar_read:{email:'test@example.invalid',status:'connected'}}
       const plan={items:[],counts:{},email:{},conflicts:[],generated_at:new Date().toISOString()}
       await page.route('**/*',async route=>{
         const req=route.request()
@@ -31,7 +32,7 @@ export async function myDayFlow({mom,kid,sibling,call}) {
         if(req.url()!=='https://pepper.invalid/api')return route.abort()
         const {action,...body}=req.postDataJSON()
         if(action==='state')return route.fulfill({json:{state}})
-        if(action==='day_plan')return route.fulfill({json:{plan}})
+        if(action==='day_plan'&&!withCalendar)return route.fulfill({json:{plan}})
         if(action==='section_state')return route.fulfill({json:{state:{}}})
         try {
           const result=await call(actor,action,body)
@@ -144,6 +145,48 @@ export async function myDayFlow({mom,kid,sibling,call}) {
       await my.locator('[class*="feature"]').first().waitFor()
       await teen.page.locator('[aria-label="My Day"][data-color="sea"]').waitFor()
       await fits(teen.page)
+      // Exercise the actual day_plan and calendar_visibility handlers at phone width.
+      const phone=await view(mom,375,true)
+      const p=phone.page
+      const hide=p.getByRole('button',{name:/Hide .*Track practice from my plan/})
+      await hide.tap()
+      const modal=p.getByRole('dialog',{name:'Hide from my plan?'})
+      await modal.getByRole('button',{name:'Keep it'}).tap()
+      await hide.tap()
+      await modal.getByText('Hide this and future events in this series').waitFor()
+      await modal.getByText(/All day · Athletics/).waitFor()
+      await fits(p)
+      if(process.env.MY_DAY_SHOTS)await p.screenshot({path:process.env.MY_DAY_SHOTS+'/calendar-hide.png'})
+      await modal.getByRole('button',{name:'Hide just this event'}).tap()
+      await hide.waitFor({state:'detached'})
+      await phone.launch()
+      await p.getByRole('button',{name:'Open connections'}).tap()
+      const manage=p.getByRole('button',{name:'Manage events'})
+      await manage.tap()
+      const events=p.getByRole('dialog',{name:'Manage events'})
+      await events.getByRole('button',{name:'Restore'}).waitFor()
+      const search=events.getByRole('searchbox')
+      await search.fill('track')
+      assert.equal(await events.getByText(/All day/).count(),3)
+      const upcoming=events.getByRole('button',{name:'Hide',exact:true})
+      assert.equal(await upcoming.count(),2)
+      await fits(p)
+      if(process.env.MY_DAY_SHOTS)await p.screenshot({path:process.env.MY_DAY_SHOTS+'/calendar-list.png'})
+      await upcoming.first().tap()
+      await modal.getByText('Hide this and future events in this series').tap()
+      await modal.waitFor({state:'detached'})
+      for(const count of [2,1]){
+        await manage.tap()
+        const restore=events.getByRole('button',{name:'Restore'})
+        await restore.first().waitFor()
+        assert.equal(await restore.count(),count)
+        if(count===2)assert.equal(await upcoming.count(),0)
+        await restore.first().tap()
+        await events.waitFor({state:'detached'})
+      }
+      await phone.launch()
+      await hide.waitFor()
+      await fits(p)
       assert.deepEqual(errors,[])
     } catch(e) {
       for (const p of [parent,teen.page,child.page]) console.error((await p.locator('body').innerText()).slice(0,540))

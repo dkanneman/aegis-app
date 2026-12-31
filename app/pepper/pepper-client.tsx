@@ -1,6 +1,7 @@
 "use client";
 
 import type { CSSProperties, FormEvent } from "react";
+import { CalendarVisibility } from "./calendar-visibility";
 import { PrivateSources, type PrivateSource } from "./private-sources";
 import { SchoolPickups, PickupSettings } from "./school-pickups";
 import { DaySettings, Routine } from "./family-day";
@@ -1368,9 +1369,15 @@ export function PepperClient() {
   const [confirmPin, setConfirmPin] = useState("");
   const [token, setSessionToken] = useState("");
   const [quickChore, setQuickChore] = useState<string | null>(null);
+  const [calendarReview, setCalendarReview] = useState<{id:string | null} | null>(null);
   const activeSessionRef = useRef("");
   function setToken(value: string) {
-    if(activeSessionRef.current !== value) setQuickChore(null);
+    if(activeSessionRef.current !== value) {
+      setQuickChore(null);
+      setCalendarReview(null);
+      setMemberState(null);
+      setSelectedItem(null);
+    }
     activeSessionRef.current = value;
     setSessionToken(value);
   }
@@ -1658,7 +1665,7 @@ export function PepperClient() {
         { action: "member_state", member_slug: slug },
         session,
       );
-      setMemberState(result.state);
+      if (activeSessionRef.current === session) setMemberState(result.state);
     } catch (error) {
       setMessage(
         error instanceof Error ? error.message : "Pepper could not open that person.",
@@ -3781,6 +3788,7 @@ export function PepperClient() {
               onGenerate={() => void generateDayPlan()}
               onOpenConnections={() => setView("connections")}
               onOpen={openDayPlanItem}
+              onHideCalendar={id => setCalendarReview({id})}
               onWarningDecision={decideDayPlanWarning}
               warningPending={(warning) => isActionPending(`warning:${warning.key}`)}
               onTaskAction={updateDayPlanTask}
@@ -4205,6 +4213,7 @@ export function PepperClient() {
               canScan={["adult_admin", "adult"].includes(state.member.role) && Boolean(state.integrations?.sources?.gmail?.email)} />
             <DaySettings key={state.member.id} call={body=>call(body,token,AbortSignal.timeout(15000))} adult={actorIsAdult}/>
             {["adult_admin", "adult", "teen"].includes(state.member.role) ? <PrivateSources key={state.member.id}
+              onManageEvents={() => setCalendarReview({id:null})}
               sources={state.integrations?.sources} ios={isPepperIOS} syncingMail={isActionPending("connection:email")}
               call={body => body.action === "source_sync" && body.capability === "gmail" ? syncMail(token) : call(body)}
               onChanged={async () => {
@@ -4237,12 +4246,29 @@ export function PepperClient() {
         ) : null}
       </div>
 
+      {calendarReview ? (
+        <CalendarVisibility initial={calendarReview.id}
+          call={(body, signal) => call({action:"calendar_visibility", ...body}, token, signal)}
+          onClose={() => setCalendarReview(null)}
+          onChanged={notice => {
+            if (activeSessionRef.current !== token) return;
+            setCalendarReview(null);
+            setMessage(notice);
+            if (view === "member" && memberState) {
+              setMemberState(null);
+              void loadMember(memberState.member.slug);
+            } else setMemberState(null);
+            void refreshDayPlanAfterChange(token);
+          }} />
+      ) : null}
+
       {selectedItem ? (
         <ItemActionSheet
           selected={selectedItem}
           state={state}
           busy={isActionPending(`item:${selectedItem.item.id}`)}
           onClose={() => setSelectedItem(null)}
+          onHideCalendar={id => { setSelectedItem(null); setCalendarReview({id}); }}
           onUpdate={(operation, changes) =>
             updateItem(selectedItem, operation, changes)
           }
@@ -4437,6 +4463,7 @@ function DayPlanPanel({
   onGenerate,
   onOpenConnections,
   onOpen,
+  onHideCalendar,
   onWarningDecision,
   warningPending,
   onTaskAction,
@@ -4449,6 +4476,7 @@ function DayPlanPanel({
   onGenerate: () => void;
   onOpenConnections: () => void;
   onOpen: (item: DayPlanItem) => void;
+  onHideCalendar: (id: string) => void;
   onWarningDecision: (warning: DayPlanWarning, operation: "dismiss" | "snooze" | "restore") => Promise<void>;
   warningPending: (warning: DayPlanWarning) => boolean;
   onTaskAction: (
@@ -4578,6 +4606,10 @@ function DayPlanPanel({
                       </span>
                       <ChevronRight className={styles.rowChevron} size={16} aria-hidden="true" />
                     </button>
+                    {item.source === "calendar" && item.record_id.startsWith("source:") ? (
+                      <button type="button" className={styles.hideCalendar} aria-label={`Hide ${item.title} from my plan`}
+                        onClick={() => onHideCalendar(item.record_id)}>Hide</button>
+                    ) : null}
                     {item.kind === "task" || item.kind === "chore" ? (
                       <DayPlanTaskMenu
                         item={item}
@@ -8410,10 +8442,12 @@ function ItemActionSheet({
   busy,
   onClose,
   onUpdate,
+  onHideCalendar,
   onUndoCapture,
 }: {
   selected: SelectedItem;
   state: PepperState;
+  onHideCalendar: (id: string) => void;
   busy: boolean;
   onClose: () => void;
   onUpdate: (
@@ -8847,6 +8881,12 @@ function ItemActionSheet({
               ? "This is read-only from Google Calendar. Make changes in Google Calendar, then sync Selected calendars."
               : "An adult or the current owner can change this item."}
           </p>
+        ) : null}
+
+        {readOnlyCalendarEvent && eventItem?.id.startsWith("source:") ? (
+          <button type="button" className={styles.sourceUndo} onClick={() => onHideCalendar(eventItem.id)}>
+            Hide from my plan
+          </button>
         ) : null}
 
         {!editing && canChangeStatus && !assignedChore && !item.deleted_at ? (

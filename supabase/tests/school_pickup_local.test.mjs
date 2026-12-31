@@ -510,7 +510,21 @@ test('synthetic Gmail through private review, changed ride, acceptance, re-open 
       await sql`insert into public.audit_log(household_id,actor_member_id,event_type,entity_type,entity_id,dedupe_key,summary)
         values(${home.id},${kid.id},'chore_checked','task',${task.id},${task.day},'Prior test checkoff')`
     }
+    const [read]=await sql`insert into private.planning_source_connections(member_id,household_id,capability,subject,email,scopes,vault_secret_id,status)
+      values(${mom.id},${home.id},'calendar_read',${randomUUID()},'test@example.invalid','dummy',${randomUUID()},'connected') returning id`
+    const {normalizeSourceEvent}=await import('../functions/_shared/planning-sources.ts')
+    const calendar={id:'track@example.invalid',timeZone:'America/Los_Angeles'}
+    await sql`update private.planning_source_connections set selected_calendars=${sql.json([{...calendar,summary:'Athletics'}])} where id=${read.id}`
+    const dates=await sql`select (${today}::date+i)::text as day from generate_series(0,3) i order by i`
+    for(const n of [0,1,2]){
+      const start={date:dates[n].day}
+      const e=normalizeSourceEvent({id:'run'+n,summary:'[PEPPER TEST] Track practice',start,end:{date:dates[n+1].day},
+        recurringEventId:'track',originalStartTime:start},calendar)
+      await sql`insert into private.planning_source_items(connection_id,source_id,data) values(${read.id},${e.source_id},${sql.json(e)})`
+    }
     await myDayFlow({mom,kid,sibling,call})
+    assert.equal((await sql`select id from private.calendar_exclusions where connection_id=${read.id}`).length,0)
+    await sql`delete from private.planning_source_connections where id=${read.id}`
   })
   await t.test('Family Day routines commit together, replays are stable, and requests stay with their actors',async()=>{
     const items=['Collect towels','Sort laundry'].map(title=>({title,owner_member_id:kid.id,due_date:today,request_id:randomUUID()}))

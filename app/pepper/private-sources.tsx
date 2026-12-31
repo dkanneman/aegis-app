@@ -17,7 +17,8 @@ export type PrivateSource = {
   selected_calendars?: Array<{ id: string; summary: string }>;
 };
 type Calendar = { id: string; summary: string };
-export function PrivateSources({ sources, call, ios, onChanged, syncingMail }: {
+export function PrivateSources({ sources, call, ios, onChanged, syncingMail, onManageEvents }: {
+  onManageEvents: () => void;
   syncingMail: boolean;
   sources?: Record<string, PrivateSource>;
   call: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -72,6 +73,8 @@ export function PrivateSources({ sources, call, ios, onChanged, syncingMail }: {
           const result = await call({ action: "source_calendars" });
           setCalendars(result.calendars as Calendar[]); setSelected(result.selected as string[]);
         })}>Choose calendars</button> : null}
+        {capability === "calendar_read" && connected ?
+          <button type="button" disabled={busy} onClick={onManageEvents}>Manage events</button> : null}
         </div>
         {message && noticeFor === capability && !source?.last_error ? <p role="status">{message}</p> : null}
       </article>;

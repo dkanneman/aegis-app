@@ -119,7 +119,14 @@ export async function disconnectReadSource(sql:Sql,member:Member,capability:Read
 }
 export async function sourceItems(sql:Sql,member:Member) {
   const rows=await sql`select c.capability,i.data from private.planning_source_items i join private.planning_source_connections c on c.id=i.connection_id where c.member_id=${member.id}::uuid and c.household_id=${member.household_id}::uuid and c.status<>'disconnected'
-    and not exists(select 1 from private.school_notices n where n.connection_id=c.id and n.message_id=i.source_id)`
+    and not exists(select 1 from private.school_notices n where n.connection_id=c.id and n.message_id=i.source_id)
+    and not exists(
+      select 1 from private.calendar_exclusions h
+      where c.capability='calendar_read' and h.connection_id=c.id
+        and h.calendar_id=i.data->>'external_calendar_id'
+        and (h.event_id=i.data->>'external_event_id' or
+          (h.series_id=i.data->>'series_id' and (i.data->>'original_slot')::timestamptz >= h.from_occurrence))
+    )`
   return {events:deduplicateSourceEvents(rows.filter(r=>r.capability==='calendar_read').map(r=>r.data as NonNullable<ReturnType<typeof normalizeSourceEvent>>)),emails:rows.filter(r=>r.capability==='gmail').map(r=>r.data as NonNullable<ReturnType<typeof emailSuggestion>>)}
 }
 export async function discoverReadCalendars(sql:Sql,member:Member,config:Config) {
